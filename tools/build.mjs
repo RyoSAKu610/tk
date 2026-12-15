@@ -11,6 +11,7 @@ const runtimeEntries = [
   'index.html',
   'docs.html',
   'console.html',
+  '404.html',
   'researchphantom.html',
   'character-story.html',
   'data-motion.html',

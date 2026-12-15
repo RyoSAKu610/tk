@@ -8,7 +8,7 @@ import { createApi } from '../src/server/api.js';
 import { loadConfig } from '../src/server/config.js';
 import { baseWeight, createHyperliquidClient, expectedWeight, extraWeight } from '../src/server/hyperliquid.js';
 import { silentLogger } from '../src/server/logger.js';
-import worker from '../src/worker/index.js';
+import worker, { ApiGateway } from '../src/worker/index.js';
 
 const META = { universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 40 }, { name: 'kPEPE', szDecimals: 0, maxLeverage: 10 }, { name: 'OLD', szDecimals: 0, maxLeverage: 3, isDelisted: true }] };
 const CTXS = [
@@ -207,8 +207,13 @@ test('non-JSON upstream bodies are rejected', async () => {
 });
 
 test('the upstream weight budget refuses work instead of exceeding Hyperliquid limits', async () => {
-  const { get } = makeApi({ exchangeStatus: () => ({ time: 1 }) }, { HL_WEIGHT_BUDGET_PER_MIN: '20', HL_WEIGHT_MAX_WAIT_MS: '0', CLIENT_BURST: '100' });
-  for (let i = 0; i < 10; i += 1) assert.equal((await get('/v1/status')).status, 200);
+  const clock = { t: 1_800_000_000_000 };
+  const { get } = makeApi({ exchangeStatus: () => ({ time: 1 }) }, { HL_WEIGHT_BUDGET_PER_MIN: '20', HL_WEIGHT_MAX_WAIT_MS: '0', CLIENT_BURST: '100' }, clock);
+  // /v1/status is cached for 5 s, so step past the cache to force an upstream call each time.
+  for (let i = 0; i < 10; i += 1) {
+    assert.equal((await get('/v1/status')).status, 200);
+    clock.t += 5_500;
+  }
   const refused = await get('/v1/status');
   assert.equal(refused.status, 503);
   assert.equal(refused.body.code, 'upstream_budget');
@@ -269,17 +274,52 @@ test('unknown routes 404, non-GET 405, and non-/v1 paths fall through to assets'
   assert.equal(await api.handle(new Request('http://local/index.html')), null);
   const catalog = await get('/v1/endpoints');
   assert.ok(catalog.body.data.unavailable.length >= 5);
-  assert.ok(catalog.body.data.endpoints.every((e) => e.upstream.length > 0));
+  assert.ok(catalog.body.data.endpoints.filter((e) => e.path !== '/v1/health').every((e) => e.upstream.length > 0));
 });
 
-test('the Worker serves /v1 itself and delegates everything else to static assets', async () => {
+/** Stand-in for a Durable Object namespace: one shared ApiGateway instance, like production's idFromName('global'). */
+function fakeNamespace(vars = {}) {
+  const calls = { ids: [], hints: [] };
+  let instance = null;
+  return {
+    calls,
+    idFromName(name) { calls.ids.push(name); return { name }; },
+    get(id, options) {
+      calls.hints.push(options?.locationHint ?? null);
+      instance ??= new ApiGateway({}, { HL_WS_ENABLED: 'false', ...vars });
+      return { fetch: (request) => instance.fetch(request) };
+    },
+  };
+}
+
+test('the Worker sends every /v1 request to one gateway object and everything else to static assets', async () => {
   const seen = [];
-  const env = { ASSETS: { fetch: async (request) => { seen.push(new URL(request.url).pathname); return new Response('asset'); } } };
+  const ns = fakeNamespace();
+  const env = { API_GATEWAY: ns, GATEWAY_LOCATION_HINT: 'apac', ASSETS: { fetch: async (request) => { seen.push(new URL(request.url).pathname); return new Response('asset'); } } };
   const asset = await worker.fetch(new Request('https://example.workers.dev/docs.html'), env);
   assert.equal(await asset.text(), 'asset');
-  const catalog = await worker.fetch(new Request('https://example.workers.dev/v1/endpoints'), env);
-  assert.equal(catalog.status, 200);
+  for (const path of ['/v1/endpoints', '/v1/health', '/v1']) {
+    assert.equal((await worker.fetch(new Request(`https://example.workers.dev${path}`), env)).status, 200, path);
+  }
+  const health = await (await worker.fetch(new Request('https://example.workers.dev/v1/health'), env)).json();
+  assert.equal(health.data.runtime, 'cloudflare-durable-object');
   assert.deepEqual(seen, ['/docs.html']);
+  assert.ok(ns.calls.ids.every((name) => name === 'global'), 'always the same object');
+  assert.ok(ns.calls.hints.every((hint) => hint === 'apac'));
+});
+
+test('the Worker reports a missing binding or an unavailable gateway instead of answering on its own', async () => {
+  const assets = { fetch: async () => new Response('asset') };
+  const missing = await worker.fetch(new Request('https://example.workers.dev/v1/markets'), { ASSETS: assets });
+  assert.equal(missing.status, 500);
+  assert.equal((await missing.json()).code, 'config_error');
+  const badHint = await worker.fetch(new Request('https://example.workers.dev/v1/markets'), { ASSETS: assets, API_GATEWAY: fakeNamespace(), GATEWAY_LOCATION_HINT: 'mars' });
+  assert.equal(badHint.status, 500);
+  const down = { idFromName: () => ({}), get: () => ({ fetch: async () => { throw new Error('Durable Object reset because its code was updated'); } }) };
+  const unavailable = await worker.fetch(new Request('https://example.workers.dev/v1/markets'), { ASSETS: assets, API_GATEWAY: down });
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).code, 'gateway_unavailable');
+  assert.equal(unavailable.headers.get('retry-after'), '1');
 });
 
 test('front-end pages contain no simulation, replica or third-party brand copy', async () => {
@@ -304,7 +344,8 @@ function bareClient(env, { sleep, clock }) {
 test('budget waiters re-check capacity after waking instead of spending the same headroom twice', async () => {
   const clock = { t: 1_000_000 };
   const sleepers = [];
-  const sleep = (ms) => new Promise((resolve) => sleepers.push({ ms, resolve }));
+  // Long waits (for the budget window) are released by the test; short settle-waits just advance the clock.
+  const sleep = (ms) => (ms <= 1_000 ? (clock.t += ms, Promise.resolve()) : new Promise((resolve) => sleepers.push({ ms, resolve })));
   const { client, calls } = bareClient({ HL_WEIGHT_BUDGET_PER_MIN: '20', HL_WEIGHT_MAX_WAIT_MS: '30000' }, { sleep, clock });
   await client.info({ type: 'meta', dex: 'a' });                    // spends the whole 20
   clock.t += 40_000;                                                  // it frees up in 20 s

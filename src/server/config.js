@@ -19,6 +19,10 @@ export const DEFAULTS = Object.freeze({
   CLIENT_RATE_PER_SEC: 5,
   CLIENT_BURST: 20,
   CACHE_MAX_ENTRIES: 500,
+  HL_WS_URL: 'wss://api.hyperliquid.xyz/ws',
+  HL_WS_ENABLED: 'true',
+  // Hyperliquid allows 1000 WebSocket subscriptions per IP.
+  HL_WS_MAX_SUBSCRIPTIONS: 200,
   CORS_ALLOW_ORIGIN: '*',
   LOG_LEVEL: 'info',
 });
@@ -55,6 +59,17 @@ export function loadConfig(env = {}) {
   }
   if (parsed.protocol !== 'https:') throw new Error('Config HL_INFO_URL must use https');
 
+  const wsUrl = env.HL_WS_URL || DEFAULTS.HL_WS_URL;
+  let parsedWs;
+  try {
+    parsedWs = new URL(wsUrl);
+  } catch {
+    throw new Error(`Config HL_WS_URL is not a valid URL: ${wsUrl}`);
+  }
+  if (parsedWs.protocol !== 'wss:') throw new Error('Config HL_WS_URL must use wss');
+  const wsEnabledRaw = String(env.HL_WS_ENABLED ?? DEFAULTS.HL_WS_ENABLED).toLowerCase();
+  if (!['true', 'false', '1', '0'].includes(wsEnabledRaw)) throw new Error('Config HL_WS_ENABLED must be true or false');
+
   const logLevel = env.LOG_LEVEL || DEFAULTS.LOG_LEVEL;
   if (!LOG_LEVELS.includes(logLevel)) throw new Error(`Config LOG_LEVEL must be one of ${LOG_LEVELS.join(', ')}`);
 
@@ -70,5 +85,8 @@ export function loadConfig(env = {}) {
     cacheMaxEntries: intValue(env, 'CACHE_MAX_ENTRIES', { min: 0, max: 100_000 }),
     corsAllowOrigin: env.CORS_ALLOW_ORIGIN || DEFAULTS.CORS_ALLOW_ORIGIN,
     logLevel,
+    wsUrl: parsedWs.toString(),
+    wsEnabled: wsEnabledRaw === 'true' || wsEnabledRaw === '1',
+    wsMaxSubscriptions: intValue(env, 'HL_WS_MAX_SUBSCRIPTIONS', { min: 1, max: 1_000 }),
   });
 }

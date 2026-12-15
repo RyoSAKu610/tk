@@ -79,6 +79,11 @@ class WeightBudget {
     return this.entries.reduce((sum, entry) => sum + entry.w, 0);
   }
 
+  /** Number of reservations whose request has not finished yet. */
+  unsettled() {
+    return this.entries.filter((entry) => entry.unsettled).length;
+  }
+
   /** Milliseconds until `weight` fits, or 0 when it fits now. */
   waitFor(weight) {
     this.prune();
@@ -145,7 +150,17 @@ export function createHyperliquidClient({
     const deadline = now() + config.weightMaxWaitMs;
     for (;;) {
       const wait = budget.waitFor(weight);
-      if (wait === 0) return budget.charge(weight);
+      if (wait === 0) {
+        const entry = budget.charge(weight);
+        entry.unsettled = true;
+        return entry;
+      }
+      // Reservations for requests still in flight usually settle lower (their
+      // worst-case row surcharge rarely materialises). Wait for those first.
+      if (now() + wait > deadline && budget.unsettled() > 0 && now() + 200 <= deadline) {
+        await sleep(200);
+        continue;
+      }
       if (now() + wait > deadline) {
         throw new UpstreamError('upstream_budget',
           `Upstream weight budget (${config.weightBudgetPerMin}/min) is spent; retry in ${Math.ceil(wait / 1000)} s`,
@@ -159,6 +174,7 @@ export function createHyperliquidClient({
   /** Replace a reservation with the weight the response actually cost. */
   function settle(entry, actual) {
     entry.w = Math.max(0, actual);
+    entry.unsettled = false;
   }
 
   async function attempt(body) {
@@ -189,7 +205,7 @@ export function createHyperliquidClient({
       } catch {
         throw new UpstreamError('upstream_invalid', 'Hyperliquid returned a body that is not JSON', { upstreamStatus: response.status });
       }
-      return { data, latency };
+      return { data, latency, requestedAt: started };
     } catch (error) {
       if (error instanceof UpstreamError) {
         if (error.retryable === undefined) error.retryable = false;
@@ -217,14 +233,14 @@ export function createHyperliquidClient({
       const reservation = await reserve(type, expectedItems);
       stats.upstreamCalls += 1;
       try {
-        const { data, latency } = await attempt(body);
+        const { data, latency, requestedAt } = await attempt(body);
         const cost = baseWeight(type) + extraWeight(type, data);
         settle(reservation, cost);
         weight += cost;
         stats.lastSuccessAt = now();
         stats.lastLatencyMs = latency;
         logger.info('upstream.ok', { type, latency_ms: latency, attempts, weight });
-        return { data, fetchedAt: now(), upstreamMs: latency, attempts, weight };
+        return { data, fetchedAt: now(), requestedAt, upstreamMs: latency, attempts, weight };
       } catch (error) {
         // A refused or failed call still counts against Hyperliquid's IP limit;
         // a budget refusal never reached Hyperliquid and holds no reservation.
@@ -254,19 +270,22 @@ export function createHyperliquidClient({
    * reserved before sending (defaults to Hyperliquid's per-call maximum).
    * Resolves to { data, fetchedAt, cached, ageMs, upstreamMs, attempts, weight }.
    */
-  async function info(body, { ttlMs = 0, expectedItems = null } = {}) {
+  async function info(body, { ttlMs = 0, expectedItems = null, minRequestedAt = null } = {}) {
     if (!body || typeof body.type !== 'string') throw new Error('info() needs a body with a type');
     stats.requests += 1;
     const key = JSON.stringify(body);
+    // minRequestedAt: only accept data whose request was sent at or after this time
+    // (used to seed the WebSocket feed without a gap).
+    const recentEnough = (value) => minRequestedAt === null || value.requestedAt >= minRequestedAt;
     if (ttlMs > 0) {
       const hit = cacheGet(key);
-      if (hit) {
+      if (hit && recentEnough(hit.value)) {
         stats.cacheHits += 1;
         return { ...hit.value, cached: true, ageMs: now() - hit.value.fetchedAt, attempts: 0, weight: 0 };
       }
       if (inflight.has(key)) {
         const shared = await inflight.get(key);
-        return { ...shared, cached: true, ageMs: now() - shared.fetchedAt, attempts: 0, weight: 0 };
+        if (recentEnough(shared)) return { ...shared, cached: true, ageMs: now() - shared.fetchedAt, attempts: 0, weight: 0 };
       }
     }
     const pending = fetchFresh(body, expectedItems);

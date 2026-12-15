@@ -285,7 +285,7 @@ const FAQ = [
   ['Do I need an API key?', 'No. The API is read-only and public. Each client IP gets a token-bucket rate limit, reported in the ratelimit-* headers, and the backend keeps its own Hyperliquid weight budget below the documented 1200 per minute.'],
   ['Why are liquidation maps, leaderboards and long trade history missing?', 'The official info API does not provide them: it answers per market or per wallet only and keeps only recent trades and the latest 5000 candles. Those datasets would need an indexer and history store this service does not run, so they are listed as unavailable instead of estimated.'],
   ['Can I place orders?', 'No. This service only reads public data. There is no order entry, no wallet connection and no signing.'],
-  ['Is there a WebSocket stream?', 'Not from this service yet. For streaming, connect to Hyperliquid’s own wss://api.hyperliquid.xyz/ws. The REST endpoints here are suitable for polling every few seconds.'],
+  ['Is there a WebSocket stream?', 'Not for clients yet. Behind the API, order books, the latest trades, the latest candles and mids are kept live over Hyperliquid’s WebSocket, so polling these REST endpoints every second or two returns data that is current to within a heartbeat. For your own stream, connect to wss://api.hyperliquid.xyz/ws.'],
 ];
 
 function renderFaq() {

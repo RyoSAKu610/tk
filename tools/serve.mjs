@@ -1,9 +1,11 @@
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApi } from '../src/server/api.js';
+import { openStandardSocket } from '../src/server/feed.js';
+import { headersFor } from '../src/server/security-headers.js';
 
 const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const port = Number.parseInt(process.env.PORT ?? '4173', 10);
@@ -55,7 +57,7 @@ function parseRange(header, size) {
 }
 
 // Same data API as the Cloudflare Worker, configured from process.env.
-const api = createApi({ env: process.env });
+const api = createApi({ env: process.env, openSocket: (url) => openStandardSocket(url), runtime: 'node' });
 
 async function handleApi(request, response) {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
@@ -105,7 +107,7 @@ const server = createServer(async (request, response) => {
     const headers = {
       'content-type': type,
       'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
+      ...headersFor(new URL(request.url ?? '/', 'http://localhost').pathname),
       'accept-ranges': 'bytes',
     };
     const range = parseRange(request.headers.range, info.size);
@@ -126,7 +128,13 @@ const server = createServer(async (request, response) => {
     if (request.method === 'HEAD') response.end();
     else createReadStream(path).pipe(response);
   } catch {
-    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('Not found');
+    // Same 404 page as Cloudflare's not_found_handling: "404-page".
+    try {
+      const page = await readFile(join(root, '404.html'));
+      response.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...headersFor('/404.html') }).end(page);
+    } catch {
+      response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('Not found');
+    }
   }
 });
 
@@ -138,6 +146,7 @@ server.listen(port, host, () => {
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.once(signal, () => {
     console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'serve.shutdown', signal }));
+    api.close();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 10_000).unref();
   });

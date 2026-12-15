@@ -56,7 +56,10 @@ async function checkStatus() {
     $('[data-st-cache]').textContent = integer(c.cacheHits);
     $('[data-st-calls]').textContent = `${integer(c.upstreamCalls)} upstream calls · ${integer(c.cacheEntries)} cached`;
     $('[data-st-count]').textContent = `${state.latencies.length} checks`;
-    $('[data-st-foot]').textContent = `retries ${c.retries} · failures ${c.failures}${c.lastError ? ` · last error ${c.lastError.code} at ${timeUTC(c.lastError.at, { seconds: true })}: ${c.lastError.detail}` : ' · no upstream errors on this instance'}`;
+    const f = data.feed ?? { state: 'unknown' };
+    const feedText = f.state === 'disabled' ? 'WebSocket feed disabled'
+      : `WebSocket ${f.healthy ? 'healthy' : f.state} · ${f.live_subscriptions ?? 0}/${f.subscriptions ?? 0} live subscriptions${f.failed_subscriptions?.length ? ` · ${f.failed_subscriptions.length} quarantined` : ''}${f.reconnects ? ` · ${f.reconnects} reconnects` : ''}`;
+    $('[data-st-foot]').textContent = `${data.runtime ?? ''} · ${feedText} · retries ${c.retries} · failures ${c.failures}${c.lastError ? ` · last error ${c.lastError.code} at ${timeUTC(c.lastError.at, { seconds: true })}: ${c.lastError.detail}` : ' · no upstream errors on this instance'}`;
     $('[data-side-status]').textContent = `${data.upstream_latency_ms} ms`;
     $('[data-side-meter]').style.width = `${Math.min(100, (c.weightUsedLastMinute / c.weightBudgetPerMin) * 100).toFixed(1)}%`;
     $('[data-side-note]').textContent = `${integer(c.weightUsedLastMinute)} / ${integer(c.weightBudgetPerMin)} weight in the last minute`;

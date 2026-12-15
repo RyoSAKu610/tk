@@ -1,0 +1,46 @@
+Verifying http://127.0.0.1:8787 at 2026-12-15T10:41:23.291Z
+
+PASS  health: server alive                           HTTP 200 · runtime cloudflare-durable-object · up 0 s
+PASS  status: Hyperliquid reachable                  261 ms · fresh · fetched 2026-12-15T10:41:23.583Z
+PASS  markets: perp list                             306 ms · fresh · fetched 2026-12-15T10:41:23.889Z
+PASS  markets/BTC: context                           196 ms · cache · fetched 2026-12-15T10:41:23.889Z
+PASS  markets/mids                                   337 ms · fresh · fetched 2026-12-15T10:41:24.408Z
+PASS  candles: BTC 1h x24                            333 ms · fresh · fetched 2026-12-15T10:41:24.758Z
+PASS  book: ETH                                      183 ms · fresh · fetched 2026-12-15T10:41:24.938Z
+PASS  trades: BTC                                    352 ms · fresh · fetched 2026-12-15T10:41:25.295Z
+PASS  funding: BTC 24h                               191 ms · fresh · fetched 2026-12-15T10:41:25.486Z
+PASS  spot: markets                                  431 ms · fresh · fetched 2026-12-15T10:41:25.914Z
+PASS  spot: HYPE/USDC book                           597 ms · fresh · fetched 2026-12-15T10:41:26.516Z
+PASS  dexs                                           203 ms · fresh · fetched 2026-12-15T10:41:26.718Z
+
+Wallet under test (buyer of the latest BTC trade): 0x78dce96236804d6958bf3c4598cf5efbc371629c
+PASS  account: summary                               231 ms · fresh · fetched 2026-12-15T10:41:26.905Z
+PASS  account: positions                             10 ms · cache · fetched 2026-12-15T10:41:26.905Z
+PASS  account: open orders                           217 ms · fresh · fetched 2026-12-15T10:41:27.170Z
+PASS  account: fills                                 321 ms · fresh · fetched 2026-12-15T10:41:27.492Z
+PASS  account: funding                               209 ms · fresh · fetched 2026-12-15T10:41:27.702Z
+PASS  account: ledger                                204 ms · fresh · fetched 2026-12-15T10:41:27.905Z
+PASS  account: portfolio                             201 ms · fresh · fetched 2026-12-15T10:41:28.103Z
+
+PASS  feed: ETH book via WebSocket                   round 1 · source wss://api.hyperliquid.xyz/ws · ws:l2Book · data current as of 1 s ago
+PASS  feed: BTC trades via WebSocket                 round 1 · source wss://api.hyperliquid.xyz/ws · ws:trades · data current as of 1 s ago
+PASS  feed: mids via WebSocket                       round 3 · source wss://api.hyperliquid.xyz/ws · ws:allMids · data current as of 0 s ago
+
+PASS  error: unknown market → 404                    HTTP 404 not_found: Unknown market NOTACOIN. List markets with /v1/markets or /v1/spot/markets.
+PASS  error: bad address → 400                       HTTP 400 invalid_parameter: address must be a 0x-prefixed 40-hex-character wallet address
+PASS  error: bad interval → 400                      HTTP 400 invalid_parameter: interval must be one of 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 8h, 12h, 1d, 3d, 1w, 1M
+PASS  cross-check: BTC vs direct Hyperliquid allMids site mark 45331 vs direct mid 45330.5 (0.001 %)
+
+Sample responses (truncated):
+{"path":"/v1/status","fetched_at":"2026-12-15T10:41:23.583Z","upstream_types":["exchangeStatus"],"data":{"status":"ok","upstream_time":1797331283271,"special_statuses":null,"upstream_latency_ms":244,"runtime":"cloudflare-durable-object","started_at":"2026-12-15T10:41:23.309Z","client":{"requests":1,"upstreamCalls":1,"cacheHits":0,"retries":0,"failures":0,"lastSuccessAt":1797331283582,"lastFailureAt":null,"lastError":null,"lastLatencyMs":244,"weightUsedLastMinute":2,"weightBudgetPerMin":900,"cacheEntries":1},"feed":{"url":"wss://api.hyperliquid.xyz/ws","state":"idle","healthy":false,"connected_at":null,"last_activity_at":null,"subscriptions":0,"max_subscriptions":200,"live_subscriptions":0,"failed_subscriptions":[],"reconnects":0,"last_error":null}}}
+{"path":"/v1/markets?limit=5","fetched_at":"2026-12-15T10:41:23.889Z","upstream_types":["metaAndAssetCtxs"],"data":[{"coin":"BTC","dex":"","mark_px":45331,"oracle_px":45351.5,"mid_px":45331.5,"prev_day_px":46939,"change_24h_pct":-3.4257227465433857,"funding_rate_1h":0.0000125,"premium":-0.0004233598,"open_interest":45936.44534,"open_interest_usd":2082345003.70754,"volume_24h_usd":4165722897.6828375,"volume_24h_base":91582.81824,"impact_bid_px":45331,"impact_ask_px":45332.3,"max_leverage":40,"sz_decimals":5,"only_isolated":false,"delisted":false},{"coin":"ETH","dex":"","mark_px":1387.1,"oracle_px":1387.8,"mid_px":1387.15,"prev_day_px":1458,"change_24h_pct":-4.862825788751721,"funding_rate_1h":0.0000055691,"premium":-0.000432339,"open_interest":761654.9836000002,"open_interest_usd":1056491627.7515601,"volume_24h_usd":1093163667.4729507,"volume_24h_base":779161.3799000005,"impact_bid_px":1387.1,"impact_ask_px":1387.2,"max_leverage":25,"sz_decimals":4,"only_isolated":false,"delisted":false}]}
+{"path":"/v1/markets/BTC","fetched_at":"2026-12-15T10:41:23.889Z","upstream_types":["meta","metaAndAssetCtxs"],"data":{"coin":"BTC","dex":"","mark_px":45331,"oracle_px":45351.5,"mid_px":45331.5,"prev_day_px":46939,"change_24h_pct":-3.4257227465433857,"funding_rate_1h":0.0000125,"premium":-0.0004233598,"open_interest":45936.44534,"open_interest_usd":2082345003.70754,"volume_24h_usd":4165722897.6828375,"volume_24h_base":91582.81824,"impact_bid_px":45331,"impact_ask_px":45332.3,"max_leverage":40,"sz_decimals":5,"only_isolated":false,"delisted":false}}
+{"path":"/v1/markets/BTC/candles?interval=1h&limit=24","fetched_at":"2026-12-15T10:41:24.758Z","upstream_types":["candleSnapshot"],"data":[{"time_open":1797246000000,"time_close":1797249599999,"open":46872,"high":46998,"low":46669,"close":46885,"volume_base":1403.03079,"trades":13100},{"time_open":1797249600000,"time_close":1797253199999,"open":46886,"high":46928,"low":46734,"close":46814,"volume_base":833.40563,"trades":10442}]}
+{"path":"/v1/markets/BTC/trades","fetched_at":"2026-12-15T10:41:25.295Z","upstream_types":["recentTrades"],"data":[{"time":1797331284075,"coin":"BTC","side":"sell","price":45331,"size":0.00917,"notional_usd":415.68526999999995,"buyer":"0x78dce96236804d6958bf3c4598cf5efbc371629c","seller":"0x835bb058b249e63110b3df172faf71e8525428a5","hash":"0xb899b04fae0ce9b1ba13044b031c8d0202370035490008835c625ba26d00c39c","tid":913240674762603},{"time":1797331284075,"coin":"BTC","side":"sell","price":45331,"size":0.001,"notional_usd":45.331,"buyer":"0x4d969e59b312970cc07af266938a4433ccae0b4c","seller":"0x835bb058b249e63110b3df172faf71e8525428a5","hash":"0xb899b04fae0ce9b1ba13044b031c8d0202370035490008835c625ba26d00c39c","tid":995122503318947}]}
+{"path":"/v1/accounts/0x78dce96236804d6958bf3c4598cf5efbc371629c","fetched_at":"2026-12-15T10:41:26.905Z","upstream_types":["clearinghouseState","spotClearinghouseState"],"data":{"address":"0x78dce96236804d6958bf3c4598cf5efbc371629c","dex":"","time":1797331286638,"account_value":24989.458945,"total_notional":404464.94088,"total_raw_usd":429454.399825,"margin_used":22470.274493,"maintenance_margin":5055.811761,"withdrawable":0,"positions":1,"spot_balances":[]}}
+{"path":"/v1/accounts/0x78dce96236804d6958bf3c4598cf5efbc371629c/fills?limit=5","fetched_at":"2026-12-15T10:41:27.492Z","upstream_types":["userFills","userFillsByTime"],"data":[{"time":1797331285498,"coin":"BTC","side":"buy","direction":"Close Short","price":45331,"size":0.00679,"notional_usd":307.79749,"start_position":-8.92927,"closed_pnl":-2.559151,"fee":-0.009233,"fee_token":"USDC","crossed":false,"liquidation":null,"hash":"0x0e617084698090de0fdb044b031ca2020186006a0483afb0b22a1bd728846ac8","oid":635247368148,"tid":546364143155259,"twap_id":null},{"time":1797331284075,"coin":"BTC","side":"buy","direction":"Close Short","price":45331,"size":0.00917,"notional_usd":415.68526999999995,"start_position":-8.93844,"closed_pnl":-3.456173,"fee":-0.01247,"fee_token":"USDC","crossed":false,"liquidation":null,"hash":"0xb899b04fae0ce9b1ba13044b031c8d0202370035490008835c625ba26d00c39c","oid":635247368148,"tid":913240674762603,"twap_id":null}]}
+{"path":"/v1/markets/ETH/book","delivery":"websocket","fetched_at":"2026-12-15T10:41:27.413Z","data":{"best_bid":1387.1,"best_ask":1387.2,"time":1797331285759}}
+{"path":"/v1/markets/BTC/trades","delivery":"websocket","fetched_at":"2026-12-15T10:41:27.413Z","data":[{"time":1797331287017,"coin":"BTC","side":"sell","price":45333,"size":0.00096,"notional_usd":43.51968,"buyer":"0xf0480a7892bc260658e82359f3c9374bc0a75444","seller":"0xb39efb5f3d3c140a5f9a90b29315a8ef591eb6e0","hash":"0x0000000000000000000000000000000000000000000000000000000000000000","tid":829807927473049},{"time":1797331286775,"coin":"BTC","side":"buy","price":45334,"size":0.00033,"notional_usd":14.96022,"buyer":"0x3d90266d4be0e79b41b68610f383f33729e9ccb0","seller":"0xecb63caa47c7c4e77f60f1ce858cf28dc2b82b00","hash":"0xf3793fc75699a482f4f2044b031cb50201e000acf19cc3559741eb1a159d7e6d","tid":788659640130854}]}
+{"path":"/v1/markets/mids","delivery":"websocket","fetched_at":"2026-12-15T10:41:35.414Z","data":{"BTC":45330.5,"ETH":1386.75,"markets":1436}}
+
+26/26 checks passed

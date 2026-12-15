@@ -10,6 +10,7 @@ Hyperliquid公式の info API(`POST https://api.hyperliquid.xyz/info`)だけを�
 - **エンドポイント**(17): status, markets, markets/mids, markets/{coin}, book, trades, candles, funding, spot/markets, dexs, accounts/{address}, positions, open-orders, fills, funding, ledger, portfolio。一覧は `GET /v1/endpoints`
 - **利用不可(作らない)**: 取引所全体の清算フィード/清算マップ、市場別ポジション一覧、リーダーボード/コホート、直近以外のトレード履歴、OI履歴/CVD、5000本より古いローソク足、WebSocket配信、APIキー/課金。理由は `/v1/endpoints` の `unavailable` と docs に記載
 
+- **実運用の構成**(2026-12-15): Workers では `/v1` を1つの Durable Object(`ApiGateway`)で処理し、キャッシュ・重み予算・制限を全体で共有する。板・約定・ローソク足・mids は Hyperliquid WebSocket から返す(`meta.delivery: websocket`)。CSP などのセキュリティヘッダー、`/v1/health`、GitHub Actions の CI と毎時の本番監視(`monitor.yml`)
 - **本番**: https://tk.monokuma3910.workers.dev (Cloudflare Workers、main への push で自動ビルド)。2026-11-24 に本番で `verify:live` 22/22
 - **引き継ぎ**: 最新の状態・残課題は `HANDOFF.md`、Cloud VM での動かし方は `deploy/vm/README.md`
 

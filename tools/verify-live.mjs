@@ -16,6 +16,7 @@ const args = process.argv.slice(2);
 const base = (args.find((a) => !a.startsWith('--')) ?? 'http://127.0.0.1:4173').replace(/\/$/, '');
 const direct = !args.includes('--no-direct');
 const HL = 'https://api.hyperliquid.xyz/info';
+const HL_WS = 'wss://api.hyperliquid.xyz/ws';
 const MAX_AGE_MS = 60_000;
 
 const results = [];
@@ -45,7 +46,7 @@ async function check(name, path, validate, { sample = false } = {}) {
     const problems = [];
     if (!Number.isFinite(fetched)) problems.push('meta.fetched_at missing');
     else if (age > MAX_AGE_MS) problems.push(`stale: fetched ${Math.round(age / 1000)} s ago`);
-    if (r.body.meta?.source !== HL) problems.push(`unexpected source ${r.body.meta?.source}`);
+    if (![HL, HL_WS].includes(r.body.meta?.source)) problems.push(`unexpected source ${r.body.meta?.source}`);
     const message = validate(r.body.data, r.body.meta);
     if (message) problems.push(message);
     record(name, problems.length === 0, problems.join('; ') || `${r.ms} ms · ${r.body.meta.cached ? 'cache' : 'fresh'} · fetched ${r.body.meta.fetched_at}`);
@@ -71,7 +72,13 @@ const positive = (n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
 
 console.log(`Verifying ${base} at ${new Date().toISOString()}\n`);
 
-await check('status: Hyperliquid reachable', '/v1/status', (d) => (d.status === 'ok' && positive(d.upstream_time) ? null : 'status not ok'), { sample: true });
+try {
+  const health = await get('/v1/health');
+  record('health: server alive', health.status === 200 && health.body?.data?.status === 'ok', `HTTP ${health.status} · runtime ${health.body?.data?.runtime ?? '?'} · up ${health.body?.data?.uptime_s ?? '?'} s`);
+} catch (error) {
+  record('health: server alive', false, `request failed: ${error.message}`);
+}
+const status = await check('status: Hyperliquid reachable', '/v1/status', (d) => (d.status === 'ok' && positive(d.upstream_time) ? null : 'status not ok'), { sample: true });
 await check('markets: perp list', '/v1/markets?limit=5', (d) => (d.length === 5 && d.every((m) => positive(m.mark_px) && positive(m.volume_24h_usd)) ? null : 'bad rows'), { sample: true });
 const btc = await check('markets/BTC: context', '/v1/markets/BTC', (d) => (d.coin === 'BTC' && positive(d.mark_px) && positive(d.open_interest) ? null : 'bad BTC row'), { sample: true });
 await check('markets/mids', '/v1/markets/mids', (d) => (positive(d.BTC) ? null : 'no BTC mid'));
@@ -100,6 +107,36 @@ if (address) {
   await check('account: portfolio', `/v1/accounts/${address}/portfolio?window=day`, (d) => (Array.isArray(d.history) ? null : 'no history'));
 } else {
   record('account endpoints', false, 'no wallet address available from the trade tape');
+}
+
+/**
+ * The WebSocket feed must take over hot data. Trades need a REST snapshot taken
+ * after the subscription is acknowledged, so allow a few rounds.
+ */
+async function expectLive(name, path, rounds = 6) {
+  let last = null;
+  for (let i = 0; i < rounds; i += 1) {
+    const r = await get(path);
+    last = r;
+    if (r.status === 200 && r.body.meta?.delivery === 'websocket') {
+      const age = Date.now() - Date.parse(r.body.meta.fetched_at);
+      record(name, r.body.meta.source === HL_WS && age < MAX_AGE_MS, `round ${i + 1} · source ${r.body.meta.source} · ${r.body.meta.upstream_types.join(',')} · data current as of ${Math.round(age / 1000)} s ago`);
+      if (sample) samples.push({ path, delivery: 'websocket', fetched_at: r.body.meta.fetched_at, data: Array.isArray(r.body.data) ? r.body.data.slice(0, 2) : r.body.data.bids ? { best_bid: r.body.data.best_bid, best_ask: r.body.data.best_ask, time: r.body.data.time } : { BTC: r.body.data.BTC, ETH: r.body.data.ETH, markets: Object.keys(r.body.data).length } });
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 3_500));
+  }
+  record(name, false, `still delivered as ${last?.body?.meta?.delivery ?? 'error'} (HTTP ${last?.status}) after ${rounds} rounds`);
+}
+const sample = true;
+const feedState = status?.data?.feed?.state;
+console.log('');
+if (!feedState || feedState === 'disabled') {
+  console.log(`SKIP  WebSocket feed checks: feed is ${feedState ?? 'not reported by this deployment'}`);
+} else {
+  await expectLive('feed: ETH book via WebSocket', '/v1/markets/ETH/book');
+  await expectLive('feed: BTC trades via WebSocket', '/v1/markets/BTC/trades');
+  await expectLive('feed: mids via WebSocket', '/v1/markets/mids');
 }
 
 console.log('');

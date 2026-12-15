@@ -93,7 +93,7 @@
               <tr><th scope="row">Upstream</th><td><code data-upstream>https://api.hyperliquid.xyz/info</code></td></tr>
               <tr><th scope="row">Auth</th><td>None. Public, read-only, rate limited per client IP.</td></tr>
               <tr><th scope="row">Catalogue</th><td><code>GET /v1/endpoints</code> — every route, its parameters, the upstream request types it uses, and what is unavailable</td></tr>
-              <tr><th scope="row">Health</th><td><code>GET /v1/status</code> — uncached round trip to Hyperliquid</td></tr>
+              <tr><th scope="row">Health</th><td><code>GET /v1/health</code> — this server only, no upstream call (for uptime monitors). <code>GET /v1/status</code> — Hyperliquid reachability (at most 5 s old), weight budget, cache and WebSocket feed state</td></tr>
             </tbody>
           </table>
         </div>
@@ -139,9 +139,10 @@
         <div class="table-wrap">
           <table class="table table--kv">
             <tbody>
-              <tr><th scope="row">source</th><td>The upstream URL the data came from.</td></tr>
-              <tr><th scope="row">upstream_types</th><td>The Hyperliquid info request types behind this endpoint.</td></tr>
-              <tr><th scope="row">fetched_at</th><td>ISO time the oldest upstream response used here was received.</td></tr>
+              <tr><th scope="row">source</th><td>The upstream the data came from: <code>https://api.hyperliquid.xyz/info</code> or <code>wss://api.hyperliquid.xyz/ws</code>.</td></tr>
+              <tr><th scope="row">delivery</th><td><code>rest</code>, <code>websocket</code> (live subscription; header <code>x-cache: LIVE</code>) or <code>local</code> (no upstream data).</td></tr>
+              <tr><th scope="row">upstream_types</th><td>The Hyperliquid request types behind this response, e.g. <code>l2Book</code> or <code>ws:l2Book</code>.</td></tr>
+              <tr><th scope="row">fetched_at</th><td>REST: when the oldest upstream response used here was received. WebSocket: when the subscription last showed activity (data or heartbeat), i.e. the time the data is known to be current.</td></tr>
               <tr><th scope="row">cached / age_ms</th><td>Whether every upstream response came from the short-lived cache, and how old the oldest one is.</td></tr>
               <tr><th scope="row">upstream_ms</th><td>Upstream round-trip time of the slowest request (0 when cached).</td></tr>
               <tr><th scope="row">count</th><td>Number of rows in <code>data</code>.</td></tr>
@@ -177,7 +178,8 @@
               <tr id="error-upstream_rate_limited"><td class="mono">503</td><td class="mono">upstream_rate_limited</td><td>Hyperliquid returned 429 after retries.</td></tr>
               <tr id="error-upstream_budget"><td class="mono">503</td><td class="mono">upstream_budget</td><td>This server’s own Hyperliquid weight budget is spent; <code>retry-after</code> says when it frees up.</td></tr>
               <tr id="error-upstream_timeout"><td class="mono">504</td><td class="mono">upstream_timeout</td><td>Hyperliquid did not answer within the timeout on every attempt.</td></tr>
-              <tr id="error-config_error"><td class="mono">500</td><td class="mono">config_error</td><td>The deployment has an invalid environment variable; the detail names it.</td></tr>
+              <tr id="error-config_error"><td class="mono">500</td><td class="mono">config_error</td><td>The deployment has an invalid environment variable (or a missing Durable Object binding); the detail names it.</td></tr>
+              <tr id="error-gateway_unavailable"><td class="mono">503</td><td class="mono">gateway_unavailable</td><td>Cloudflare only: the shared API gateway was briefly unavailable (e.g. during a deploy). Retry after <code>retry-after</code>.</td></tr>
             </tbody>
           </table>
         </div>
@@ -198,6 +200,8 @@
             <tbody data-limits><tr><td>Loading limits…</td></tr></tbody>
           </table>
         </div>
+        <h2>Live data over WebSocket</h2>
+        <p>Order books (full precision), the latest trades, the latest candles (no <code>start_time</code>/<code>end_time</code>) and mids are kept current over one Hyperliquid WebSocket connection, which costs no REST weight. Subscriptions start on the first request for a market and stop after 10 minutes without requests. Data is served from the WebSocket only while the socket is healthy and the subscription is acknowledged; trades and candles also need a REST snapshot requested after that acknowledgement, so nothing in between is missing. Otherwise the response comes from REST — never from a stale stream.</p>
         <h2>Upstream weights</h2>
         <p>Per Hyperliquid’s documentation: <code>l2Book</code>, <code>allMids</code>, <code>clearinghouseState</code>, <code>spotClearinghouseState</code> and <code>exchangeStatus</code> weigh 2; other info requests weigh 20; <code>recentTrades</code>, <code>userFills</code>, <code>fundingHistory</code>, <code>userFunding</code> and similar add 1 per 20 rows returned; <code>candleSnapshot</code> adds 1 per 60 candles.</p>
         <h2>Cache lifetimes</h2>
@@ -211,12 +215,12 @@
               <tr><td>Candles, spot markets, fills (a full fills page costs 120 weight)</td><td class="num mono">10 s</td></tr>
               <tr><td>Funding history, user funding, ledger, portfolio</td><td class="num mono">60 s</td></tr>
               <tr><td>Perp dex list and market metadata used to validate names</td><td class="num mono">5 min</td></tr>
-              <tr><td><code>/v1/status</code></td><td class="num mono">never</td></tr>
+              <tr><td><code>/v1/status</code> (Hyperliquid <code>exchangeStatus</code>)</td><td class="num mono">5 s</td></tr>
             </tbody>
           </table>
         </div>
         <p>When <code>start_time</code> and <code>end_time</code> are omitted, the default window is aligned (candles to the interval, funding and ledger to the hour), so every client asking for “the latest” shares one cached upstream call. The weight of a response’s rows is reserved before the call is sent, so one large response can’t push the server past its budget.</p>
-        <div class="doc-callout"><b>Per isolate.</b> On Cloudflare Workers the cache, the client bucket and the weight budget live in each isolate’s memory, so they are approximate across a busy deployment. Add a Cloudflare rate-limiting rule for a hard global limit.</div>
+        <div class="doc-callout"><b>One gateway.</b> On Cloudflare Workers every <code>/v1</code> request is handled by a single Durable Object, so the cache, the weight budget, the per-client limit and the WebSocket feed are shared by all traffic. On a VM the single Node process plays the same role. If the gateway restarts (deploys, evictions), its cache and feed start empty and refill from REST.</div>
       </section>
 
       <!-- ============================== REFERENCE ============================== -->
@@ -255,7 +259,11 @@
               <tr><td class="mono">CLIENT_BURST</td><td class="mono">20</td><td>Bucket size per client IP.</td></tr>
               <tr><td class="mono">CACHE_MAX_ENTRIES</td><td class="mono">500</td><td>LRU size of the response cache (0 disables it).</td></tr>
               <tr><td class="mono">CORS_ALLOW_ORIGIN</td><td class="mono">*</td><td>Value of <code>access-control-allow-origin</code>.</td></tr>
-              <tr><td class="mono">LOG_LEVEL</td><td class="mono">info</td><td>debug, info, warn or error. Logs are one JSON object per line.</td></tr>
+              <tr><td class="mono">LOG_LEVEL</td><td class="mono">info</td><td>debug, info, warn or error. Logs are one JSON object per line; 5xx responses log at warn with their error code.</td></tr>
+              <tr><td class="mono">HL_WS_URL</td><td class="mono">wss://api.hyperliquid.xyz/ws</td><td>Hyperliquid WebSocket (wss only).</td></tr>
+              <tr><td class="mono">HL_WS_ENABLED</td><td class="mono">true</td><td>false serves everything over REST.</td></tr>
+              <tr><td class="mono">HL_WS_MAX_SUBSCRIPTIONS</td><td class="mono">200</td><td>Cap on live subscriptions (Hyperliquid allows 1000 per IP). Beyond it requests use REST.</td></tr>
+              <tr><td class="mono">GATEWAY_LOCATION_HINT</td><td class="mono">apac</td><td>Cloudflare only: where the gateway Durable Object is created (first creation only).</td></tr>
               <tr><td class="mono">HOST / PORT</td><td class="mono">127.0.0.1 / 4173</td><td>Node server only (<code>npm start</code>, VM). Use 0.0.0.0 only when exposing the port directly.</td></tr>
               <tr><td class="mono">TRUST_PROXY</td><td class="mono">0</td><td>Node server only. 1 = take the client IP from <code>X-Forwarded-For</code> set by your reverse proxy; 0 = use the TCP peer, so clients can’t spoof the rate-limit key.</td></tr>
             </tbody>

@@ -1,5 +1,51 @@
 # Handoff
 
+## 2026-12-15 実運用向けの強化(ブランチ `handoff/cloud-vm`、PR #7)
+
+### 何が問題だったか(本番で実測)
+- Cloudflare Workers ではリクエストが毎回ほぼ別のアイソレートに届いていた。1クライアントの連続20リクエストが少なくとも6つの別アイソレートに分散し、同じ `/v1/markets` のキャッシュヒットは10回中3回だけだった。そのため、キャッシュ・Hyperliquid の重み予算(900/分)・クライアントごとのレート制限がアイソレートごとにバラバラで、**全体では効いていなかった**。アクセスが増えると Hyperliquid の IP 制限(1200/分)を超える危険があった
+- 画面のポーリングが REST だけだったため、閲覧者の数に比例して上流の重みが増えていた(ランディング1人で約390/分)
+
+### この回の変更
+1. **単一ゲートウェイ(Durable Object)**: Worker は `/v1` を1つの Durable Object `ApiGateway` に転送し、そこで `createApi()` を動かす。キャッシュ・重み予算・クライアント制限・WebSocket が全トラフィックで共有される。`wrangler.jsonc` に `durable_objects` と `migrations`(`new_sqlite_classes`)を追加。設置場所の指定は `GATEWAY_LOCATION_HINT=apac`(Hyperliquid は東京)。VM 版はもともと1プロセスなので同じ形
+2. **Hyperliquid WebSocket フィード**(`src/server/feed.js`): 板・直近の約定・最新のローソク足・mids を `wss://api.hyperliquid.xyz/ws` で常時購読し、メモリから返す。REST の重みはかからない
+   - 返すのは次の条件をすべて満たすときだけ: ソケットが健全(ping/pong)、購読が現在の接続で受理済み、約定とローソク足は**受理後に送った** REST スナップショットで埋めてある。それ以外は REST に戻る(古いストリームのデータは出さない)
+   - **Hyperliquid は無効な購読を受けると接続ごと切る**(実測)。購読は最大4件ずつ送り、切断時に未受理だったものは1件ずつ再送して原因を特定し、隔離する。コイン名は購読前に公式メタデータで検証済み
+   - 10分間読まれない購読は解除し、購読がなくなったら接続を閉じる。上限は200購読(公式は1000)
+   - 応答の `meta.delivery`(`rest` / `websocket` / `local`)・`source`・`x-cache: LIVE` で出所を明示
+3. **予算と起動時の負荷**: 送信時刻で seed を判定する。受理を最大1.5秒待って REST 1回で seed できるようにした。資金調達の予約重みは期間から計算する(24時間なら500件ではなく25件分)。予約が精算されるのを少し待ってから断るようにした。5xx は警告ログにエラーコード付きで出る
+4. **`/v1/health`**(上流を呼ばない生存確認)。`/v1/status` は最大5秒キャッシュになり、フィードの状態と実行環境を返す
+5. **セキュリティヘッダー**: データ画面に CSP(外部読み込みなし・インラインスクリプト禁止)、全ページに nosniff・Referrer-Policy・X-Frame-Options・Permissions-Policy・HSTS。Workers は `dist/_headers`(ビルドで生成)、VM は `tools/serve.mjs` で付与。共通定義は `src/server/security-headers.js`。`404.html` を追加
+6. **CI**: `.github/workflows/ci.yml`(push / PR ごとにテスト・ビルド・Worker バンドル確認)と、`.github/workflows/monitor.yml`(毎時 `verify-live` で本番を実データ確認。失敗すると GitHub から通知)
+7. `verify-live` に health と WebSocket 配信の確認を追加(26項目)。WebSocket を返さない旧デプロイでは自動的に SKIP
+
+### 検証(2026-12-15、この環境から実データ)
+- `npm test` 91/91(フィード: パイプライン送信、無効購読の隔離、seed の条件、停止の検知、アイドル解除、REST↔WebSocket の切り替え、ローソク足の重ね合わせ。ゲートウェイ: 同一オブジェクトへの転送、バインディング欠落時の 500、停止時の 503)
+- **Node サーバー**: `verify-live` 26/26。記録: `docs/verification/2026-12-15-node-server.txt`
+- **Workers ランタイム(`wrangler dev` / workerd、Durable Object 経由)**: `verify-live` 26/26。WebSocket も Workers の Upgrade 方式で実接続した。記録: `docs/verification/2026-12-15-workers-runtime-local.txt`
+- 約定: WebSocket の一覧を公式 REST と6回突合し、**欠けは0件**
+- ローソク足: 1m / 15m / 1h で確定足87本を公式と突合し、**全一致**
+- 負荷(Node、実データ、ブラウザ12画面・7銘柄・90秒): 定常で**105 weight/分**(以前の見積もりは約2,900/分で予算を超過)。起動直後の12秒間は580/分。エラー0
+- 無効なコインの購読: 実際に接続が切られ、そのコインだけが隔離され、残りは復帰した
+- 障害時: WebSocket だけが落ちた場合はデータ23項目すべてを REST で返し、WebSocket の3項目だけが FAIL になる(監視が検知する)。Hyperliquid 全体に届かない場合は 502 `upstream_unreachable` を返し、`/v1/health` は 200
+- ブラウザ: 4画面で CSP 違反・JS エラーともに0。Workers ランタイムでもヘッダーと 404 を確認
+
+### 未検証
+- **本番(Cloudflare 上の Durable Object)での動作。** ステージングへのデプロイ用トークンは見送られたため、main へのマージ後に `npm run verify:live -- https://tk.monokuma3910.workers.dev` で確認すること(26/26 になるはず)
+  - 初回は Durable Object の作成(migration `v1`)が走る。Workers Free プランでも SQLite 型の Durable Object は使える想定
+  - 問題があれば main で該当コミットを revert して push すれば、以前の(アイソレート単位の)版に戻る
+- PR ブランチの Workers Builds は、Cloudflare 側の「本番以外のブランチ」の設定で失敗している(ログ未確認)。CI は GitHub Actions 側で走る
+- `monitor.yml` は既定ブランチでしか定期実行されないため、マージ後から動く
+- 404 ページは存在しないパスで配信されるが、Cloudflare のヘッダー規則はパス一致なので、そこには CSP が付かない(共通のセキュリティヘッダーは付く)
+
+### 次にやること
+1. マージ → 本番で `verify-live` を実行 → Actions から `Production monitor` を手動実行して通知が来ることを確認
+2. 規模がさらに大きくなったら: ウォレット系(約定履歴は1回120 weight)の WebSocket 化(`userFills` など。ただし公式の上限はユーザー別購読10人分まで)、クライアント向けストリーム(SSE)
+3. Cloudflare の別プロジェクト `tkp` の Git 連携を外す。ResearchPhantom の同期ワークフローが毎日失敗している件(別件)
+
+---
+
+
 ## 2026-11-26 Cloud VM への引き継ぎ準備と調整(ブランチ `handoff/cloud-vm`)
 
 ### 現在の状態

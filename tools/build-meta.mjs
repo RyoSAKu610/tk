@@ -3,6 +3,7 @@ import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createApi, API_VERSION } from '../src/server/api.js';
 import { silentLogger } from '../src/server/logger.js';
+import { headersFile } from '../src/server/security-headers.js';
 
 const dist = new URL('../dist/', import.meta.url);
 
@@ -57,6 +58,8 @@ for (const name of expected) {
 
 await mkdir(dist, { recursive: true });
 await writeFile(new URL('build-meta.js', dist), script, 'utf8');
+// Security headers for Cloudflare Workers static assets (tools/serve.mjs applies the same values).
+await writeFile(new URL('_headers', dist), headersFile(), 'utf8');
 
 const files = (await collect(dist.pathname)).filter((path) => !path.endsWith('build-meta.js') && !path.endsWith('.nojekyll'));
 files.push(new URL('build-meta.js', dist).pathname);

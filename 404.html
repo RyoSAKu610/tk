@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-skin="dash">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d0d0d">
+  <meta name="robots" content="noindex">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23FD592B'/%3E%3Cpath d='M16 18h32v8H36v22h-8V26H16z' fill='%230d0d0d'/%3E%3C/svg%3E">
+  <!-- Served for every missing path, so assets use absolute URLs. -->
+  <link rel="stylesheet" href="/src/hyperdash/tokens.css">
+  <link rel="stylesheet" href="/src/hyperdash/shell.css">
+  <link rel="stylesheet" href="/src/hyperdash/skin-dash.css">
+  <link rel="stylesheet" href="/src/hyperdash/skin-terminal.css">
+  <title>Not found — Ticksmith</title>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap site-header__inner">
+      <a class="brand" href="/" aria-label="Ticksmith home">
+        <span class="brand__mark" aria-hidden="true">T</span>
+        <span class="brand__text">tick<b>smith</b></span>
+      </a>
+      <div class="site-header__tools">
+        <div class="skin-switch" role="group" aria-label="Design direction">
+          <button type="button" class="skin-switch__btn" data-skin-target="dash" aria-pressed="true"><span aria-hidden="true">◧</span> Dash</button>
+          <button type="button" class="skin-switch__btn" data-skin-target="terminal" aria-pressed="false"><span aria-hidden="true">▚</span> Terminal</button>
+        </div>
+      </div>
+    </div>
+  </header>
+  <main class="section">
+    <div class="wrap">
+      <p class="eyebrow">404</p>
+      <h1>This page doesn’t exist.</h1>
+      <p class="section__lede">API paths start with <code>/v1</code> — see <a href="/v1/endpoints">/v1/endpoints</a> for the list.</p>
+      <p style="margin-top:24px"><a class="btn btn--primary" href="/">Home</a> <a class="btn btn--ghost" href="/docs.html">Docs</a> <a class="btn btn--ghost" href="/console.html">Console</a></p>
+    </div>
+  </main>
+  <script type="module" src="/src/hyperdash/not-found.js"></script>
+</body>
+</html>
