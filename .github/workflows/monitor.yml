@@ -2,7 +2,7 @@ name: Production monitor
 
 # Hourly end-to-end check of the live site against real Hyperliquid data
 # (tools/verify-live.mjs: every endpoint, freshness, WebSocket delivery, error
-# paths, and a BTC cross-check against Hyperliquid directly). A failed run is
+# paths, and price and trades cross-checked against Hyperliquid directly). A failed run is
 # the alert: GitHub notifies by email/app per your notification settings.
 on:
   schedule:
@@ -34,4 +34,5 @@ jobs:
         # tools/verify-live.mjs has no dependencies, so no npm ci.
         env:
           TARGET_URL: ${{ github.event.inputs.url || 'https://tk.monokuma3910.workers.dev' }}
-        run: node tools/verify-live.mjs "$TARGET_URL"
+        # One failed run can be a passing hiccup at Hyperliquid; alert only if it persists.
+        run: node tools/verify-live.mjs "$TARGET_URL" || { echo "Failed once; checking again in 90 s"; sleep 90; node tools/verify-live.mjs "$TARGET_URL"; }

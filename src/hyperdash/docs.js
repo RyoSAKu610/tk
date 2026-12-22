@@ -140,6 +140,7 @@ function renderReference(catalog, filter = '') {
 function renderLimits(limits) {
   $('[data-limits]').innerHTML = `
     <tr><th scope="row">Per client</th><td>${escapeHtml(String(limits.client_rate_per_sec))} requests/s, burst ${escapeHtml(String(limits.client_burst))}. Exceeding it returns <code>429 rate_limited</code> with <code>retry-after</code>.</td></tr>
+    <tr><th scope="row">Per client, upstream</th><td>${escapeHtml(String(limits.client_weight_per_min))} Hyperliquid weight/min. Only uncached requests count; beyond it they return <code>429</code> while cached and streamed data stay available.</td></tr>
     <tr><th scope="row">Upstream budget</th><td>${escapeHtml(String(limits.upstream_weight_budget_per_min))} weight/min (Hyperliquid’s limit is 1200 per IP). When spent, requests wait briefly, then fail with <code>503 upstream_budget</code>.</td></tr>
     <tr><th scope="row">Upstream timeout</th><td>${escapeHtml(String(limits.upstream_timeout_ms))} ms per attempt, ${escapeHtml(String(limits.upstream_max_retries))} retries with exponential backoff and jitter.</td></tr>`;
 }

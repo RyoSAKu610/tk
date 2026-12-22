@@ -2,8 +2,8 @@
 /**
  * End-to-end check against a running deployment (local `npm run dev` or the
  * Cloudflare Worker). Every endpoint is called for real, freshness is checked
- * via meta.fetched_at, BTC's mark price is cross-checked against a direct call
- * to the official Hyperliquid API, and the error paths are exercised.
+ * via meta.fetched_at and the data's own timestamps, price and trades are
+ * cross-checked against Hyperliquid directly, and the error paths are exercised.
  *
  *   npm run verify:live                               # http://127.0.0.1:4173
  *   npm run verify:live -- https://tk.example.workers.dev
@@ -88,7 +88,12 @@ await check('candles: BTC 1h x24', '/v1/markets/BTC/candles?interval=1h&limit=24
   if (!(last.high >= last.low && positive(last.close))) return 'bad OHLC';
   return Date.now() - last.time_open > 2 * 3_600_000 ? 'latest candle older than 2 h' : null;
 }, { sample: true });
-await check('book: ETH', '/v1/markets/ETH/book', (d) => (d.bids.length && d.asks.length && d.best_bid < d.best_ask ? null : 'crossed or empty book'));
+// By the exchange's own timestamp: a cached or slowly pushed book can look fresh by fetch time.
+await check('book: ETH, current', '/v1/markets/ETH/book', (d) => {
+  if (!d.bids.length || !d.asks.length || d.best_bid >= d.best_ask) return 'crossed or empty book';
+  const age = Date.now() - d.time;
+  return age > 10_000 ? `book is ${Math.round(age / 1000)} s old by exchange time` : null;
+});
 const trades = await check('trades: BTC', '/v1/markets/BTC/trades', (d) => (d.length && d.every((t) => positive(t.price) && /^0x[0-9a-f]{40}$/.test(t.buyer)) ? null : 'bad trades'), { sample: true });
 await check('funding: BTC 24h', '/v1/markets/BTC/funding', (d) => (d.length >= 20 ? null : `only ${d.length} prints`));
 await check('spot: markets', '/v1/spot/markets?limit=5', (d) => (d.length === 5 ? null : 'bad spot rows'));
@@ -110,8 +115,8 @@ if (address) {
 }
 
 /**
- * The WebSocket feed must take over hot data. Trades need a REST snapshot taken
- * after the subscription is acknowledged, so allow a few rounds.
+ * The WebSocket feed must take over trades and candles. It needs one REST snapshot
+ * requested after the subscription is acknowledged, so allow a few rounds.
  */
 async function expectLive(name, path, rounds = 6) {
   let last = null;
@@ -121,7 +126,7 @@ async function expectLive(name, path, rounds = 6) {
     if (r.status === 200 && r.body.meta?.delivery === 'websocket') {
       const age = Date.now() - Date.parse(r.body.meta.fetched_at);
       record(name, r.body.meta.source === HL_WS && age < MAX_AGE_MS, `round ${i + 1} · source ${r.body.meta.source} · ${r.body.meta.upstream_types.join(',')} · data current as of ${Math.round(age / 1000)} s ago`);
-      if (sample) samples.push({ path, delivery: 'websocket', fetched_at: r.body.meta.fetched_at, data: Array.isArray(r.body.data) ? r.body.data.slice(0, 2) : r.body.data.bids ? { best_bid: r.body.data.best_bid, best_ask: r.body.data.best_ask, time: r.body.data.time } : { BTC: r.body.data.BTC, ETH: r.body.data.ETH, markets: Object.keys(r.body.data).length } });
+      if (sample) samples.push({ path, delivery: 'websocket', fetched_at: r.body.meta.fetched_at, data: Array.isArray(r.body.data) ? r.body.data.slice(0, 2) : r.body.data });
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 3_500));
@@ -134,9 +139,8 @@ console.log('');
 if (!feedState || feedState === 'disabled') {
   console.log(`SKIP  WebSocket feed checks: feed is ${feedState ?? 'not reported by this deployment'}`);
 } else {
-  await expectLive('feed: ETH book via WebSocket', '/v1/markets/ETH/book');
   await expectLive('feed: BTC trades via WebSocket', '/v1/markets/BTC/trades');
-  await expectLive('feed: mids via WebSocket', '/v1/markets/mids');
+  await expectLive('feed: BTC 1m candles via WebSocket', '/v1/markets/BTC/candles?interval=1m&limit=30');
 }
 
 console.log('');
@@ -144,15 +148,33 @@ await expectProblem('error: unknown market → 404', '/v1/markets/NOTACOIN/book'
 await expectProblem('error: bad address → 400', '/v1/accounts/0x123', 400, 'invalid_parameter');
 await expectProblem('error: bad interval → 400', '/v1/markets/BTC/candles?interval=7m', 400, 'invalid_parameter');
 
+/** Compare with Hyperliquid directly: price against its order book, trades one by one. */
+async function hyperliquid(body) {
+  const response = await fetch(HL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const data = response.ok ? await response.json() : null;
+  if (data === null) throw new Error(`HTTP ${response.status}, no data`);
+  return data;
+}
 if (direct && btc) {
   try {
-    const response = await fetch(HL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'allMids' }) });
-    const mids = await response.json();
-    const directMid = Number(mids.BTC);
-    const diff = Math.abs(directMid - btc.data.mark_px) / directMid;
-    record('cross-check: BTC vs direct Hyperliquid allMids', diff < 0.005, `site mark ${btc.data.mark_px} vs direct mid ${directMid} (${(diff * 100).toFixed(3)} %)`);
+    const book = await hyperliquid({ type: 'l2Book', coin: 'BTC' });
+    const mid = (Number(book.levels[0][0].px) + Number(book.levels[1][0].px)) / 2;
+    const now = (await get('/v1/markets/BTC')).body.data;
+    const diff = Math.abs(mid - now.mid_px) / mid;
+    record('cross-check: BTC mid vs Hyperliquid book', diff < 0.005, `site ${now.mid_px} vs direct ${mid} (${(diff * 100).toFixed(3)} %)`);
   } catch (error) {
-    record('cross-check: BTC vs direct Hyperliquid allMids', false, `direct call failed: ${error.cause?.message ?? error.message}`);
+    record('cross-check: BTC mid vs Hyperliquid book', false, `comparison failed: ${error.cause?.message ?? error.message}`);
+  }
+  try {
+    const reference = await hyperliquid({ type: 'recentTrades', coin: 'BTC' });
+    await new Promise((resolve) => setTimeout(resolve, 4_000)); // past the 3 s REST cache and the stream delay
+    const served = (await get('/v1/markets/BTC/trades')).body;
+    const have = new Set(served.data.map((t) => t.tid));
+    const expected = reference.filter((t) => t.time > served.data.at(-1).time);
+    const missing = expected.filter((t) => !have.has(t.tid)).length;
+    record('cross-check: BTC trades complete', missing === 0, `${expected.length - missing}/${expected.length} of Hyperliquid's latest trades present (${served.meta.delivery ?? 'rest'})`);
+  } catch (error) {
+    record('cross-check: BTC trades complete', false, `comparison failed: ${error.cause?.message ?? error.message}`);
   }
 }
 

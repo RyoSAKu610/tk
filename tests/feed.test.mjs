@@ -20,7 +20,7 @@ class FakeSocket {
   subscribes() { return this.sent.filter((m) => m.method === 'subscribe').map((m) => m.subscription); }
 }
 
-function harness(options = {}) {
+function harness(options = {}, openSocket = null) {
   const clock = { t: 1_000_000 };
   const timers = new Map();
   let nextId = 0;
@@ -32,7 +32,7 @@ function harness(options = {}) {
     random: () => 0.5,
     setTimer: (fn, ms) => { nextId += 1; timers.set(nextId, { at: clock.t + ms, fn }); return nextId; },
     clearTimer: (id) => timers.delete(id),
-    openSocket: async () => { const s = new FakeSocket(); sockets.push(s); return s; },
+    openSocket: openSocket ?? (async () => { const s = new FakeSocket(); sockets.push(s); return s; }),
     options: { pingMs: 30_000, idleMs: 600_000, reconnectBaseMs: 1_000, ...options },
   });
   async function advance(ms) {
@@ -53,148 +53,180 @@ function harness(options = {}) {
 
 const trade = (tid, time, px = '100.0') => ({ coin: 'BTC', side: 'B', px, sz: '1', time, hash: `0x${tid}`, tid, users: ['0xa', '0xb'] });
 
+const T = (coin) => ({ type: 'trades', coin });
+const live = (h, coin) => h.feed.snapshot().live_subscriptions && h.feed.trades(coin);
+
 test('up to four subscriptions are in flight at once; the next goes out as each is acknowledged', async () => {
   const h = harness();
-  for (const coin of ['BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'DOGE']) h.feed.book(coin);
+  for (const coin of ['BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'DOGE']) h.feed.trades(coin);
   await flush();
   const s = h.last();
   assert.deepEqual(s.subscribes().map((x) => x.coin), ['BTC', 'ETH', 'SOL', 'HYPE']);
-  s.ack({ type: 'l2Book', coin: 'ETH', nSigFigs: null });
+  s.ack(T('ETH'));
   assert.deepEqual(s.subscribes().map((x) => x.coin), ['BTC', 'ETH', 'SOL', 'HYPE', 'XRP']);
-  for (const coin of ['BTC', 'SOL', 'HYPE', 'XRP']) s.ack({ type: 'l2Book', coin });
+  for (const coin of ['BTC', 'SOL', 'HYPE', 'XRP']) s.ack(T(coin));
   assert.equal(s.subscribes().length, 6);
 });
 
-test('when the socket drops with several subscriptions in flight, they are retried one at a time to find the bad one', async () => {
+test('a subscription that keeps dropping the socket is isolated and quarantined; the others recover', async () => {
   const h = harness();
-  h.feed.book('BTC');
-  h.feed.book('NOTACOIN');
+  h.feed.trades('BTC');
+  h.feed.trades('NOTACOIN');
   await flush();
   assert.equal(h.last().subscribes().length, 2, 'both in flight together');
-  h.last().drop(1006);
-  await h.advance(1_000);
-  const s2 = h.last();
-  assert.equal(s2.subscribes().length, 1, 'suspects are sent alone');
-  const first = s2.subscribes()[0].coin;
-  if (first === 'BTC') {
-    s2.ack({ type: 'l2Book', coin: 'BTC' });
-    assert.equal(s2.subscribes().at(-1).coin, 'NOTACOIN');
-    s2.drop(1006);
-  } else {
-    s2.drop(1006);
+  // Behave like Hyperliquid: acknowledge valid coins, drop the socket on the invalid one.
+  for (let i = 0; i < 6; i += 1) {
+    const s = h.last();
+    const open = s.subscribes().map((x) => x.coin).filter((c) => !s.acked?.has(c));
+    if (open.includes('NOTACOIN')) { s.drop(1006); await h.advance(5_000); continue; }
+    for (const coin of open) { (s.acked ??= new Set()).add(coin); s.ack(T(coin)); }
   }
-  await h.advance(5_000);
-  const s3 = h.last();
-  if (first !== 'BTC') {
-    // NOTACOIN went first and was quarantined; BTC (still a suspect) is retried alone.
-    assert.deepEqual(s3.subscribes(), [{ type: 'l2Book', coin: 'BTC' }]);
-  }
-  s3.ack({ type: 'l2Book', coin: 'BTC' });
-  s3.emit({ channel: 'l2Book', data: { coin: 'BTC', time: 9, levels: [[], []] } });
-  assert.ok(h.feed.book('BTC'));
-  assert.deepEqual(h.feed.snapshot().failed_subscriptions.map((f) => f.key), ['l2Book:NOTACOIN']);
+  h.feed.seedTrades('BTC', [trade(1, 1)], h.clock.t);
+  assert.ok(h.feed.trades('BTC'), 'the valid coin is live');
+  assert.equal(h.feed.trades('NOTACOIN'), null);
+  assert.deepEqual(h.feed.snapshot().quarantined.map((q) => q.key), ['trades:NOTACOIN']);
 });
 
-test('a subscription that makes Hyperliquid drop the socket is quarantined; the others recover', async () => {
+test('one network drop while a good coin is subscribing does not quarantine it', async () => {
   const h = harness();
-  h.feed.book('BTC');
+  h.feed.trades('BTC');
   await flush();
-  h.last().ack({ type: 'l2Book', coin: 'BTC' });
-  h.feed.book('NOTACOIN');
-  assert.deepEqual(h.last().subscribes().at(-1), { type: 'l2Book', coin: 'NOTACOIN' });
-  h.last().drop(1006);                       // what Hyperliquid does for an invalid coin
-  await h.advance(1_000);                     // reconnect backoff
-  assert.equal(h.sockets.length, 2);
-  const s2 = h.last();
-  assert.deepEqual(s2.subscribes(), [{ type: 'l2Book', coin: 'BTC' }], 'the bad one is not re-sent');
-  s2.ack({ type: 'l2Book', coin: 'BTC' });
-  s2.emit({ channel: 'l2Book', data: { coin: 'BTC', time: 5, levels: [[{ px: '1', sz: '1', n: 1 }], [{ px: '2', sz: '1', n: 1 }]] } });
-  assert.equal(h.feed.book('BTC').book.coin, 'BTC');
-  assert.equal(h.feed.book('NOTACOIN'), null);
-  assert.equal(h.feed.snapshot().failed_subscriptions[0].key, 'l2Book:NOTACOIN');
+  h.last().drop(1006);
+  await h.advance(5_000);
+  h.last().ack(T('BTC'));
+  h.feed.seedTrades('BTC', [trade(1, 1)], h.clock.t);
+  assert.ok(h.feed.trades('BTC'));
+  assert.equal(h.feed.snapshot().quarantined.length, 0);
 });
 
-test('trades are only served once a REST snapshot taken after the subscription was acknowledged fills the gap', async () => {
+test('a slow acknowledgement only pauses a coin: it is retried and recovers', async () => {
+  const h = harness();
+  h.feed.trades('BTC');
+  await flush();
+  await h.advance(5_000);
+  h.last().emit({ channel: 'pong' });
+  assert.equal(h.feed.snapshot().quarantined.length, 1);
+  for (let i = 0; i < 4; i += 1) { await h.advance(9_000); h.last().emit({ channel: 'pong' }); }
+  h.feed.trades('BTC');
+  assert.equal(h.last().subscribes().length, 2, 'subscribed again after the quarantine');
+  // Hyperliquid had registered the first one after all and answers like this:
+  h.last().emit({ channel: 'error', data: 'Already subscribed: {"type":"trades","coin":"BTC"}' });
+  h.feed.seedTrades('BTC', [trade(1, 1)], h.clock.t);
+  assert.ok(h.feed.trades('BTC'));
+});
+
+test('trades: a REST snapshot requested before the acknowledgement is ignored, one requested after fills the list', async () => {
   const h = harness();
   assert.equal(h.feed.trades('BTC'), null);
   await flush();
   const s = h.last();
-  h.feed.seedTrades('BTC', [trade(1, 900)], h.clock.t);       // before the ack: cannot prove no gap
-  s.ack({ type: 'trades', coin: 'BTC' });
+  h.feed.seedTrades('BTC', [trade(1, 900)], h.clock.t);
+  s.ack(T('BTC'));
   assert.equal(h.feed.trades('BTC'), null);
   h.clock.t += 10;
-  h.feed.seedTrades('BTC', [trade(1, 900), trade(2, 950)], h.clock.t);
-  s.emit({ channel: 'trades', data: [trade(3, 1000), trade(2, 950)] });
-  const live = h.feed.trades('BTC');
-  assert.deepEqual(live.rows.map((t) => t.tid), [3, 2, 1], 'merged, de-duplicated, newest first');
-  s.drop(1001);                                                // after a disconnect the list may have a gap again
-  await h.advance(1_000);
-  h.last().ack({ type: 'trades', coin: 'BTC' });
+  h.feed.seedTrades('BTC', [trade(5, 940), trade(6, 950)], h.clock.t);
+  s.emit({ channel: 'trades', data: [trade(7, 1000), trade(6, 950)] });
+  assert.deepEqual(h.feed.trades('BTC').rows.map((t) => t.tid), [7, 6, 5], 'no trade from the early snapshot: a gap could follow it');
+});
+
+test('after a disconnect nothing received earlier survives: no gap in trades, no frozen candle', async () => {
+  const h = harness();
+  const candle = (t, c) => ({ t, T: t + 59_999, s: 'BTC', i: '1m', o: '1', h: '9', l: '1', c, v: '1', n: 1 });
+  h.feed.trades('BTC');
+  h.feed.candles('BTC', '1m');
+  await flush();
+  let s = h.last();
+  s.ack(T('BTC'));
+  s.ack({ type: 'candle', coin: 'BTC', interval: '1m' });
+  h.feed.seedTrades('BTC', [trade(1, 10)], h.clock.t);
+  h.feed.seedCandles('BTC', '1m', [candle(0, '1')], h.clock.t);
+  s.emit({ channel: 'candle', data: candle(60_000, '2') });          // still forming when the socket drops
+  s.drop(1006);
+  await h.advance(5_000);
+  s = h.last();
+  s.ack(T('BTC'));
+  s.ack({ type: 'candle', coin: 'BTC', interval: '1m' });
   assert.equal(h.feed.trades('BTC'), null);
+  assert.equal(h.feed.candles('BTC', '1m'), null);
+  h.feed.seedTrades('BTC', [trade(8, 80), trade(9, 90)], h.clock.t);
+  h.feed.seedCandles('BTC', '1m', [candle(0, '1'), candle(60_000, '3'), candle(120_000, '4')], h.clock.t);
+  assert.deepEqual(h.feed.trades('BTC').rows.map((t) => t.tid), [9, 8], 'trade 1 is gone: trades 2-7 were missed');
+  assert.equal(h.feed.candles('BTC', '1m').rows[1].c, '3', 'closed during the outage: the REST value wins');
 });
 
 test('a silent socket is treated as stale and replaced', async () => {
   const h = harness();
-  h.feed.book('BTC');
+  h.feed.trades('BTC');
   await flush();
-  h.last().ack({ type: 'l2Book', coin: 'BTC' });
-  h.last().emit({ channel: 'l2Book', data: { coin: 'BTC', time: 1, levels: [[], []] } });
-  assert.ok(h.feed.book('BTC'));
-  await h.advance(30_000);                                     // ping sent, no pong
+  h.last().ack(T('BTC'));
+  h.feed.seedTrades('BTC', [trade(1, 1)], h.clock.t);
+  assert.ok(live(h, 'BTC'));
+  await h.advance(30_000);
   assert.deepEqual(h.last().sent.at(-1), { method: 'ping' });
   await h.advance(30_000);
-  assert.equal(h.feed.book('BTC'), null, 'no activity for two ping intervals');
-  await h.advance(2_000);
-  assert.ok(h.sockets.length >= 2, 'reconnected');
+  assert.equal(h.feed.trades('BTC'), null, 'no activity for two ping intervals');
+  await h.advance(5_000);
+  assert.equal(h.sockets.length, 2, 'reconnected');
+});
+
+test('a connection that drops right after opening is retried ever more slowly', async () => {
+  const h = harness();
+  h.feed.trades('BTC');
+  await flush();
+  for (let i = 0; i < 12; i += 1) { h.last().drop(1006); await h.advance(1_000); }
+  assert.ok(h.sockets.length <= 5, `opened ${h.sockets.length} sockets in 12 s`);
+  assert.ok(h.feed.snapshot().reconnects >= 3);
+});
+
+test('a connect attempt that never answers times out and is retried', async () => {
+  let attempts = 0;
+  const h = harness({}, () => { attempts += 1; return new Promise(() => {}); });
+  h.feed.trades('BTC');
+  await flush();
+  await h.advance(10_000);
+  assert.match(h.feed.snapshot().last_error.detail, /timed out/);
+  await h.advance(5_000);
+  assert.equal(attempts, 2);
 });
 
 test('unread subscriptions are dropped after the idle period and the socket closes', async () => {
   const h = harness({ idleMs: 120_000 });
-  h.feed.mids();
+  h.feed.trades('BTC');
   await flush();
-  h.last().ack({ type: 'allMids' });
-  for (let i = 0; i < 6; i += 1) {
-    await h.advance(25_000);
-    h.last().emit({ channel: 'pong' });
-  }
-  await h.advance(60_000);
+  h.last().ack(T('BTC'));
+  for (let i = 0; i < 8; i += 1) { await h.advance(25_000); h.last().emit({ channel: 'pong' }); }
   assert.ok(h.sockets[0].sent.some((m) => m.method === 'unsubscribe'));
   assert.equal(h.sockets[0].closed, true);
-  assert.equal(h.feed.snapshot().subscriptions, 0);
+  assert.deepEqual([h.feed.snapshot().subscriptions, h.feed.snapshot().state, h.sockets.length], [0, 'idle', 1]);
 });
 
-test('the API serves the book over REST until the feed is live, then from the WebSocket with provenance', async () => {
-  const sockets = [];
-  const meta = { universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 40 }] };
-  const restBook = { coin: 'BTC', time: 1, levels: [[{ px: '99', sz: '1', n: 1 }], [{ px: '101', sz: '1', n: 1 }]] };
-  const api = createApi({
-    env: {},
-    logger: silentLogger,
-    openSocket: async () => { const s = new FakeSocket(); sockets.push(s); return s; },
-    fetchImpl: async (url, init) => {
-      const body = JSON.parse(init.body);
-      const data = body.type === 'meta' ? meta : body.type === 'l2Book' ? restBook : body.type === 'recentTrades' ? [trade(7, 5)] : null;
-      return new Response(JSON.stringify(data), { status: data ? 200 : 500 });
-    },
-  });
-  const get = async (path) => { const r = await api.handle(new Request(`http://local${path}`)); return { r, body: await r.json() }; };
-  const first = await get('/v1/markets/BTC/book');
-  assert.equal(first.body.meta.delivery, 'rest');
-  assert.deepEqual(first.body.meta.upstream_types, ['l2Book']);
+test('at capacity the least recently read subscription makes room; recently read ones stay', async () => {
+  const h = harness({ maxSubscriptions: 2 });
+  h.feed.trades('OLD');
+  h.feed.trades('BTC');
   await flush();
-  const s = sockets[0];
-  s.ack({ type: 'l2Book', coin: 'BTC' });
-  s.emit({ channel: 'l2Book', data: { coin: 'BTC', time: 2, levels: [[{ px: '100', sz: '3', n: 2 }], [{ px: '100.5', sz: '1', n: 1 }]] } });
-  const second = await get('/v1/markets/BTC/book');
-  assert.equal(second.body.meta.delivery, 'websocket');
-  assert.equal(second.body.meta.source, 'wss://api.hyperliquid.xyz/ws');
-  assert.deepEqual(second.body.meta.upstream_types, ['ws:l2Book']);
-  assert.equal(second.r.headers.get('x-cache'), 'LIVE');
-  assert.equal(second.body.data.best_bid, 100);
-  assert.equal(second.body.data.time, 2);
-  const aggregated = await get('/v1/markets/BTC/book?n_sig_figs=3');
-  assert.equal(aggregated.body.meta.delivery, 'rest', 'aggregated books still come from REST');
-  api.close();
+  h.last().ack(T('OLD'));
+  h.last().ack(T('BTC'));
+  assert.equal(await h.feed.waitForAck(T('ETH')), null, 'both were just read');
+  await h.advance(29_000); h.last().emit({ channel: 'pong' });
+  await h.advance(29_000); h.last().emit({ channel: 'pong' });
+  await h.advance(5_000);
+  h.feed.trades('BTC');
+  h.feed.trades('ETH');
+  assert.deepEqual(h.last().sent.filter((m) => m.method === 'unsubscribe').map((m) => m.subscription.coin), ['OLD']);
+  assert.equal(h.last().subscribes().at(-1).coin, 'ETH');
+});
+
+test('candle history is bounded and the reported coverage follows it', async () => {
+  const h = harness({ candlesKeep: 3 });
+  const candle = (t) => ({ t, T: t + 59_999, s: 'BTC', i: '1m', o: '1', h: '1', l: '1', c: '1', v: '1', n: 1 });
+  h.feed.candles('BTC', '1m');
+  await flush();
+  h.last().ack({ type: 'candle', coin: 'BTC', interval: '1m' });
+  h.feed.seedCandles('BTC', '1m', [0, 1, 2, 3, 4].map((i) => candle(i * 60_000)), h.clock.t);
+  const got = h.feed.candles('BTC', '1m');
+  assert.equal(got.rows.length, 3);
+  assert.equal(got.oldest, 120_000);
 });
 
 test('candles: REST history seeded after the ack, WebSocket keeps the forming candle current and is never overwritten by REST', async () => {

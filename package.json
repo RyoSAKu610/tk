@@ -18,7 +18,8 @@
     "test": "npm run build && node --test tests/*.test.mjs src/data/motion-model.test.mjs",
     "verify:live": "node tools/verify-live.mjs",
     "start": "node tools/serve.mjs",
-    "setup:vm": "bash deploy/vm/setup.sh"
+    "setup:vm": "bash deploy/vm/setup.sh",
+    "soak": "node tools/soak.mjs"
   },
   "engines": {
     "node": ">=22"

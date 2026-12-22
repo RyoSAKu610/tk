@@ -1,15 +1,18 @@
 /**
  * Client for the official Hyperliquid info endpoint (POST /info).
  *
- * - Hard timeout per attempt (AbortController).
+ * - Hard timeout per attempt and an overall deadline per call, so callers get
+ *   our error before a browser gives up.
  * - Retries with exponential backoff + jitter for network errors, timeouts,
- *   HTTP 429 and 5xx. 4xx responses are never retried.
+ *   HTTP 429, 5xx and empty (`null`) bodies. Other 4xx are never retried.
+ * - After HTTP 429 every call pauses for a growing cooldown instead of
+ *   hammering an IP limit that is already exhausted.
  * - Client-side weight budget that mirrors Hyperliquid's documented IP limits
  *   (1200 weight/min; l2Book/allMids/clearinghouseState/… weigh 2, most info
  *   requests 20, plus per-item surcharges). When the budget is spent the call
  *   waits briefly, then fails with `upstream_budget` rather than risking a ban.
- * - Short TTL cache and in-flight de-duplication so bursts of identical
- *   requests cost one upstream call.
+ * - Short TTL cache (bounded by entries and by bytes) and in-flight
+ *   de-duplication so bursts of identical requests cost one upstream call.
  *
  * Nothing here ever invents data: every failure surfaces as UpstreamError.
  */
@@ -115,7 +118,10 @@ export function createHyperliquidClient({
   if (typeof fetchImpl !== 'function') throw new Error('A fetch implementation is required');
   const budget = new WeightBudget({ budget: config.weightBudgetPerMin, now });
   const cache = new Map();
+  let cacheBytes = 0;
   const inflight = new Map();
+  let cooldownUntil = 0;
+  let rateLimitedInARow = 0;
   const stats = {
     requests: 0, upstreamCalls: 0, cacheHits: 0, retries: 0, failures: 0,
     lastSuccessAt: null, lastFailureAt: null, lastError: null, lastLatencyMs: null,
@@ -124,16 +130,25 @@ export function createHyperliquidClient({
   function cacheGet(key) {
     const entry = cache.get(key);
     if (!entry) return null;
-    if (entry.expires <= now()) { cache.delete(key); return null; }
+    if (entry.expires <= now()) { cacheDelete(key); return null; }
     cache.delete(key);
     cache.set(key, entry);
     return entry;
   }
 
+  function cacheDelete(key) {
+    const entry = cache.get(key);
+    if (entry && cache.delete(key)) cacheBytes -= entry.bytes;
+  }
+
   function cacheSet(key, entry) {
-    if (config.cacheMaxEntries === 0) return;
+    if (config.cacheMaxEntries === 0 || entry.bytes > config.cacheMaxBytes) return;
+    // Drop what has expired first: wallet pages alone can be ~1 MB each.
+    for (const [k, e] of cache) if (e.expires <= now()) cacheDelete(k);
+    cacheDelete(key);
     cache.set(key, entry);
-    while (cache.size > config.cacheMaxEntries) cache.delete(cache.keys().next().value);
+    cacheBytes += entry.bytes;
+    while (cache.size > config.cacheMaxEntries || cacheBytes > config.cacheMaxBytes) cacheDelete(cache.keys().next().value);
   }
 
   /**
@@ -177,9 +192,9 @@ export function createHyperliquidClient({
     entry.unsettled = false;
   }
 
-  async function attempt(body) {
+  async function attempt(body, timeoutMs) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = now();
     try {
       const response = await fetchImpl(config.infoUrl, {
@@ -197,15 +212,29 @@ export function createHyperliquidClient({
           { status: response.status === 429 ? 503 : 502, upstreamStatus: response.status },
         );
         failure.retryable = response.status === 429 || response.status >= 500;
+        if (response.status === 429) {
+          rateLimitedInARow += 1;
+          const pause = Math.min(30_000, 2_000 * 2 ** (rateLimitedInARow - 1));
+          cooldownUntil = Math.max(cooldownUntil, now() + pause);
+          failure.retryAfterMs = pause;
+          logger.warn('upstream.cooldown', { pause_ms: pause });
+        }
         throw failure;
       }
+      rateLimitedInARow = 0;
       let data;
       try {
         data = JSON.parse(text);
       } catch {
         throw new UpstreamError('upstream_invalid', 'Hyperliquid returned a body that is not JSON', { upstreamStatus: response.status });
       }
-      return { data, latency, requestedAt: started };
+      if (data === null) {
+        // Seen live under load: HTTP 200 with a bare `null`. There is nothing to serve.
+        const failure = new UpstreamError('upstream_invalid', `Hyperliquid returned no data for ${body.type}`, { upstreamStatus: response.status });
+        failure.retryable = true;
+        throw failure;
+      }
+      return { data, latency, requestedAt: started, bytes: text.length };
     } catch (error) {
       if (error instanceof UpstreamError) {
         if (error.retryable === undefined) error.retryable = false;
@@ -214,7 +243,7 @@ export function createHyperliquidClient({
       const timedOut = error?.name === 'AbortError';
       const wrapped = new UpstreamError(
         timedOut ? 'upstream_timeout' : 'upstream_unreachable',
-        timedOut ? `Hyperliquid did not answer within ${config.timeoutMs} ms` : `Could not reach Hyperliquid: ${error?.cause?.message || error?.message || error}`,
+        timedOut ? `Hyperliquid did not answer within ${timeoutMs} ms` : `Could not reach Hyperliquid: ${error?.cause?.message || error?.message || error}`,
         { status: timedOut ? 504 : 502 },
       );
       wrapped.retryable = true;
@@ -224,30 +253,58 @@ export function createHyperliquidClient({
     }
   }
 
-  async function fetchFresh(body, expectedItems) {
+  /** Wait out a short 429 cooldown; refuse when it is longer than a request may wait. */
+  async function passCooldown(deadline) {
+    const pause = cooldownUntil - now();
+    if (pause <= 0) return;
+    if (pause > config.weightMaxWaitMs || now() + pause >= deadline) {
+      throw new UpstreamError('upstream_rate_limited', `Hyperliquid is rate limiting this server; retry in ${Math.ceil(pause / 1000)} s`, { status: 503, upstreamStatus: 429, retryAfterMs: pause });
+    }
+    await sleep(pause);
+  }
+
+  /**
+   * `payer` (optional) is the client's own weight quota: reserve(weight) throws
+   * when the client may not spend that much, settle(entry, cost) corrects it.
+   */
+  async function fetchFresh(body, expectedItems, payer) {
     const type = body.type;
+    const deadline = now() + config.deadlineMs;
     let attempts = 0;
     let weight = 0;
     for (;;) {
       attempts += 1;
-      const reservation = await reserve(type, expectedItems);
+      await passCooldown(deadline);
+      const debit = payer?.reserve(expectedWeight(type, expectedItems));
+      let reservation;
+      try {
+        reservation = await reserve(type, expectedItems);
+      } catch (error) {
+        payer?.settle(debit, 0);
+        throw error;
+      }
       stats.upstreamCalls += 1;
       try {
-        const { data, latency, requestedAt } = await attempt(body);
+        const { data, latency, requestedAt, bytes } = await attempt(body, Math.max(1, Math.min(config.timeoutMs, deadline - now())));
         const cost = baseWeight(type) + extraWeight(type, data);
         settle(reservation, cost);
+        payer?.settle(debit, cost);
         weight += cost;
         stats.lastSuccessAt = now();
         stats.lastLatencyMs = latency;
         logger.info('upstream.ok', { type, latency_ms: latency, attempts, weight });
-        return { data, fetchedAt: now(), requestedAt, upstreamMs: latency, attempts, weight };
+        return { data, fetchedAt: now(), requestedAt, bytes, upstreamMs: latency, attempts, weight };
       } catch (error) {
         // A refused or failed call still counts against Hyperliquid's IP limit;
         // a budget refusal never reached Hyperliquid and holds no reservation.
         settle(reservation, baseWeight(type));
+        payer?.settle(debit, baseWeight(type));
         weight += baseWeight(type);
         error.attempts = attempts;
-        const retryable = error.retryable && attempts <= config.maxRetries;
+        const backoff = config.retryBaseMs * 2 ** (attempts - 1);
+        const pause = Math.max(Math.round(backoff / 2 + random() * backoff), cooldownUntil - now());
+        // Only retry when a useful amount of time is left before the caller's deadline.
+        const retryable = error.retryable && attempts <= config.maxRetries && now() + pause + 1_000 < deadline;
         logger[retryable ? 'warn' : 'error']('upstream.fail', {
           type, attempts, code: error.code, upstream_status: error.upstreamStatus, detail: error.message, will_retry: retryable,
         });
@@ -258,8 +315,7 @@ export function createHyperliquidClient({
           throw error;
         }
         stats.retries += 1;
-        const backoff = config.retryBaseMs * 2 ** (attempts - 1);
-        await sleep(Math.round(backoff / 2 + random() * backoff));
+        await sleep(pause);
       }
     }
   }
@@ -270,7 +326,7 @@ export function createHyperliquidClient({
    * reserved before sending (defaults to Hyperliquid's per-call maximum).
    * Resolves to { data, fetchedAt, cached, ageMs, upstreamMs, attempts, weight }.
    */
-  async function info(body, { ttlMs = 0, expectedItems = null, minRequestedAt = null } = {}) {
+  async function info(body, { ttlMs = 0, expectedItems = null, minRequestedAt = null, payer = null } = {}) {
     if (!body || typeof body.type !== 'string') throw new Error('info() needs a body with a type');
     stats.requests += 1;
     const key = JSON.stringify(body);
@@ -284,18 +340,23 @@ export function createHyperliquidClient({
         return { ...hit.value, cached: true, ageMs: now() - hit.value.fetchedAt, attempts: 0, weight: 0 };
       }
       if (inflight.has(key)) {
-        const shared = await inflight.get(key);
-        if (recentEnough(shared)) return { ...shared, cached: true, ageMs: now() - shared.fetchedAt, attempts: 0, weight: 0 };
+        const shared = await inflight.get(key).catch((error) => {
+          // Another client's quota refusal is not this client's problem.
+          if (error.code === 'rate_limited') return null;
+          throw error;
+        });
+        if (shared && recentEnough(shared)) return { ...shared, cached: true, ageMs: now() - shared.fetchedAt, attempts: 0, weight: 0 };
       }
     }
-    const pending = fetchFresh(body, expectedItems);
+    const pending = fetchFresh(body, expectedItems, payer);
     if (ttlMs > 0) inflight.set(key, pending);
     try {
       const value = await pending;
-      if (ttlMs > 0) cacheSet(key, { value, expires: now() + ttlMs });
+      if (ttlMs > 0) cacheSet(key, { value, expires: now() + ttlMs, bytes: value.bytes });
       return { ...value, cached: false, ageMs: 0 };
     } finally {
-      if (ttlMs > 0) inflight.delete(key);
+      // A later request may have replaced this one; leave its entry alone.
+      if (inflight.get(key) === pending) inflight.delete(key);
     }
   }
 
@@ -305,6 +366,8 @@ export function createHyperliquidClient({
       weightUsedLastMinute: budget.used(),
       weightBudgetPerMin: config.weightBudgetPerMin,
       cacheEntries: cache.size,
+      cacheBytes,
+      cooldownMs: Math.max(0, cooldownUntil - now()),
     };
   }
 

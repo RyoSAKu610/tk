@@ -10,7 +10,7 @@ import { createLogger } from './logger.js';
 import { loadConfig } from './config.js';
 import { createMarketFeed } from './feed.js';
 
-export const API_VERSION = '2026-12-15';
+export const API_VERSION = '2026-12-22';
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const DAY = 86_400_000;
@@ -236,7 +236,11 @@ export const UNAVAILABLE = Object.freeze([
   { topic: 'WebSocket streams, CSV/NDJSON output, API keys and billing', reason: 'Not implemented in this backend. Use Hyperliquid’s own WebSocket (wss://api.hyperliquid.xyz/ws) for streaming.' },
 ]);
 
-function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
+/**
+ * Routes. Handlers receive `hl` bound to the calling client's weight quota; the
+ * outer `hl` is used only for shared metadata (coin and dex lists, cached 5 min).
+ */
+function routes({ hl, now, feed, runtime, startedAt }) {
   /** A source record for data served from the WebSocket feed. */
   const wsSource = (asOf, type) => ({ fetchedAt: asOf, cached: false, ageMs: Math.max(0, now() - asOf), upstreamMs: 0, via: 'websocket', type });
 
@@ -304,7 +308,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
     {
       path: '/v1/status', group: 'Service', summary: 'Upstream health: Hyperliquid `exchangeStatus` (at most 5 s old), plus the weight budget, cache and WebSocket feed state of this server.',
       upstream: ['exchangeStatus'], params: [],
-      async handler() {
+      async handler({ hl }) {
         const r = await hl.info({ type: 'exchangeStatus' }, { ttlMs: 5_000 });
         return {
           data: {
@@ -325,7 +329,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'include_delisted', in: 'query', description: 'true to keep delisted markets' },
         { name: 'limit', in: 'query', description: '1–1000, default 1000' },
       ],
-      async handler({ query }) {
+      async handler({ query, hl }) {
         const dex = await dexParam(query);
         const sort = query.get('sort') || 'volume';
         const sorters = {
@@ -346,15 +350,10 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
       },
     },
     {
-      path: '/v1/markets/mids', group: 'Markets', summary: 'Mid price of every perp and spot market.',
-      upstream: ['allMids', 'ws:allMids'], params: [{ name: 'dex', in: 'query', description: 'HIP-3 perp dex name. Empty = main dex (includes spot @N mids).' }],
-      async handler({ query }) {
+      path: '/v1/markets/mids', group: 'Markets', summary: 'Mid price of every perp and spot market. Hyperliquid refreshes this list only about every 12 s; /v1/markets and /v1/markets/{coin}/book carry fresher mids.',
+      upstream: ['allMids'], params: [{ name: 'dex', in: 'query', description: 'HIP-3 perp dex name. Empty = main dex (includes spot @N mids).' }],
+      async handler({ query, hl }) {
         const dex = await dexParam(query);
-        const live = dex ? null : feed?.mids();
-        if (live) {
-          const data = Object.fromEntries(Object.entries(live.mids).map(([coin, px]) => [coin, num(px)]));
-          return { data, sources: [wsSource(live.asOf, 'ws:allMids')], count: Object.keys(data).length };
-        }
         const r = await hl.info(dex ? { type: 'allMids', dex } : { type: 'allMids' }, { ttlMs: 1_000 });
         const data = Object.fromEntries(Object.entries(r.data).map(([coin, px]) => [coin, num(px)]));
         return { data, sources: [r], count: Object.keys(data).length };
@@ -363,7 +362,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
     {
       path: '/v1/markets/:coin', group: 'Markets', summary: 'One perp market’s live context. Accepts BTC, kPEPE or HIP-3 names like xyz:XYZ100.',
       upstream: ['meta', 'metaAndAssetCtxs'], params: [{ name: 'coin', in: 'path', required: true, example: 'BTC' }],
-      async handler({ params }) {
+      async handler({ params, hl }) {
         const market = await resolveCoin(params.coin);
         if (market.kind !== 'perp') throw invalid(`${market.coin} is a spot market; use /v1/spot/markets`);
         const r = await hl.info(market.dex ? { type: 'metaAndAssetCtxs', dex: market.dex } : { type: 'metaAndAssetCtxs' }, { ttlMs: 5_000 });
@@ -374,12 +373,12 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
     },
     {
       path: '/v1/markets/:coin/book', group: 'Markets', summary: 'L2 order book snapshot (up to 20 levels per side) with spread.',
-      upstream: ['l2Book', 'ws:l2Book'],
+      upstream: ['l2Book'],
       params: [
         { name: 'coin', in: 'path', required: true, example: 'BTC' },
-        { name: 'n_sig_figs', in: 'query', description: '2–5 to aggregate price levels; empty = full precision (served live from the WebSocket feed)' },
+        { name: 'n_sig_figs', in: 'query', description: '2–5 to aggregate price levels; empty = full precision' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const market = await resolveCoin(params.coin);
         const body = { type: 'l2Book', coin: market.coin };
         const sig = query.get('n_sig_figs');
@@ -388,10 +387,9 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
           if (![2, 3, 4, 5].includes(value)) throw invalid('n_sig_figs must be 2, 3, 4 or 5');
           body.nSigFigs = value;
         }
-        const live = body.nSigFigs ? null : feed?.book(market.coin);
-        const r = live ? null : await hl.info(body, { ttlMs: 1_000 });
-        const book = live ? live.book : r.data;
-        if (!book) throw new ApiProblem('not_found', `No order book for ${market.coin}`);
+        // REST, not the feed: Hyperliquid pushes l2Book only every ~18 s, while this call costs just 2 weight.
+        const r = await hl.info(body, { ttlMs: 1_000 });
+        const book = r.data;
         const side = (levels) => levels.map((l) => ({ px: num(l.px), sz: num(l.sz), orders: l.n }));
         const bids = side(book.levels[0] ?? []);
         const asks = side(book.levels[1] ?? []);
@@ -405,14 +403,14 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
             spread: mid !== null ? bestAsk - bestBid : null,
             spread_bps: mid ? ((bestAsk - bestBid) / mid) * 10_000 : null,
           },
-          sources: [live ? wsSource(live.asOf, 'ws:l2Book') : r],
+          sources: [r],
         };
       },
     },
     {
       path: '/v1/markets/:coin/trades', group: 'Markets', summary: 'Most recent trades of one market (up to 100) with buyer and seller wallets. Older trades are not available upstream.',
       upstream: ['recentTrades', 'ws:trades'], params: [{ name: 'coin', in: 'path', required: true, example: 'BTC' }],
-      async handler({ params }) {
+      async handler({ params, hl }) {
         const market = await resolveCoin(params.coin);
         const live = feed?.trades(market.coin);
         if (live) return { data: live.rows.map(tradeRow), sources: [wsSource(live.asOf, 'ws:trades')] };
@@ -420,7 +418,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         // from the next request on the list comes from the WebSocket.
         const ackAt = feed ? await feed.waitForAck({ type: 'trades', coin: market.coin }) : null;
         const r = await hl.info({ type: 'recentTrades', coin: market.coin }, { ttlMs: 3_000, minRequestedAt: ackAt });
-        feed?.seedTrades(market.coin, r.data, r.requestedAt ?? 0);
+        feed?.seedTrades(market.coin, r.data, r.requestedAt);
         const rows = r.data.map(tradeRow).sort((a, b) => b.time - a.time);
         return { data: rows, sources: [r] };
       },
@@ -435,7 +433,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'end_time', in: 'query', description: 'Unix ms. Default: now' },
         { name: 'limit', in: 'query', description: '1–5000, default 200 (latest candles are kept)' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const market = await resolveCoin(params.coin);
         const interval = query.get('interval') || '1h';
         const step = CANDLE_INTERVALS[interval];
@@ -445,14 +443,15 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         const { start, end } = timeRange(query, { defaultSpan: step * limit, align: step, now: now() });
         const extra = { coin: market.coin, interval, start_time: start, end_time: end };
         // "Latest N candles": served from the WebSocket once its seeded history covers the window.
-        const live = latest ? feed?.candles(market.coin, interval) : null;
+        const streamed = latest && feed && limit <= feed.maxCandles;
+        const live = streamed ? feed.candles(market.coin, interval) : null;
         if (live && live.oldest <= start + step) {
           const rows = live.rows.filter((c) => c.t >= start && c.t <= end).map(candleRow).slice(-limit);
           return { data: rows, sources: [wsSource(live.asOf, 'ws:candle')], extra };
         }
-        const ackAt = latest && feed ? await feed.waitForAck({ type: 'candle', coin: market.coin, interval }) : null;
+        const ackAt = streamed ? await feed.waitForAck({ type: 'candle', coin: market.coin, interval }) : null;
         const r = await hl.info({ type: 'candleSnapshot', req: { coin: market.coin, interval, startTime: start, endTime: end } }, { ttlMs: 10_000, expectedItems: Math.ceil((end - start) / step) + 1, minRequestedAt: ackAt });
-        if (latest) feed?.seedCandles(market.coin, interval, r.data, r.requestedAt ?? 0);
+        if (streamed) feed.seedCandles(market.coin, interval, r.data, r.requestedAt);
         const rows = r.data.map(candleRow).sort((a, b) => a.time_open - b.time_open).slice(-limit);
         return { data: rows, sources: [r], extra };
       },
@@ -465,7 +464,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'start_time', in: 'query', description: 'Unix ms. Default: 24 h ago' },
         { name: 'end_time', in: 'query', description: 'Unix ms. Default: now' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const market = await resolveCoin(params.coin);
         if (market.kind !== 'perp') throw invalid('funding exists only for perp markets');
         const { start, end } = timeRange(query, { defaultSpan: DAY, align: HOUR, openEnd: true, now: now() });
@@ -481,7 +480,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
     {
       path: '/v1/spot/markets', group: 'Markets', summary: 'Spot pairs with mark, mid, 24 h change, volume and supply.',
       upstream: ['spotMetaAndAssetCtxs'], params: [{ name: 'limit', in: 'query', description: '1–5000, default 5000' }],
-      async handler({ query }) {
+      async handler({ query, hl }) {
         const limit = parseLimit(query, 5000, 5000);
         const r = await hl.info({ type: 'spotMetaAndAssetCtxs' }, { ttlMs: 10_000 });
         const [meta, ctxs] = r.data;
@@ -504,7 +503,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
     {
       path: '/v1/dexs', group: 'Markets', summary: 'Perp dexs (the main dex plus HIP-3 builder-deployed dexs).',
       upstream: ['perpDexs'], params: [],
-      async handler() {
+      async handler({ hl }) {
         const r = await hl.info({ type: 'perpDexs' }, { ttlMs: 300_000 });
         const rows = r.data.map((d) => (d === null
           ? { name: '', full_name: 'Hyperliquid', deployer: null, fee_recipient: null }
@@ -519,7 +518,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'address', in: 'path', required: true, example: '0x…' },
         { name: 'dex', in: 'query', description: 'HIP-3 perp dex for the perp side. Empty = main dex.' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const dex = await dexParam(query);
         const [perp, spot] = await Promise.all([
@@ -543,7 +542,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
       path: '/v1/accounts/:address/positions', group: 'Accounts', summary: 'Open perp positions with entry, mark, PnL, leverage and liquidation price.',
       upstream: ['clearinghouseState'],
       params: [{ name: 'address', in: 'path', required: true, example: '0x…' }, { name: 'dex', in: 'query', description: 'HIP-3 perp dex. Empty = main dex.' }],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const dex = await dexParam(query);
         const r = await hl.info(dex ? { type: 'clearinghouseState', user, dex } : { type: 'clearinghouseState', user }, { ttlMs: 3_000 });
@@ -555,7 +554,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
       path: '/v1/accounts/:address/open-orders', group: 'Accounts', summary: 'Resting orders including trigger (TP/SL) orders.',
       upstream: ['frontendOpenOrders'],
       params: [{ name: 'address', in: 'path', required: true, example: '0x…' }, { name: 'dex', in: 'query', description: 'HIP-3 perp dex. Empty = main dex.' }],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const dex = await dexParam(query);
         const r = await hl.info(dex ? { type: 'frontendOpenOrders', user, dex } : { type: 'frontendOpenOrders', user }, { ttlMs: 3_000 });
@@ -571,7 +570,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'end_time', in: 'query', description: 'Unix ms' },
         { name: 'limit', in: 'query', description: '1–2000, default 100' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const limit = parseLimit(query, 100, 2000);
         const start = parseTime(query, 'start_time');
@@ -597,7 +596,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'start_time', in: 'query', description: 'Unix ms. Default: 7 d ago' },
         { name: 'end_time', in: 'query', description: 'Unix ms. Default: now' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const { start, end } = timeRange(query, { defaultSpan: 7 * DAY, align: HOUR, openEnd: true, now: now() });
         const body = { type: 'userFunding', user, startTime: start };
@@ -617,7 +616,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'start_time', in: 'query', description: 'Unix ms. Default: 30 d ago' },
         { name: 'end_time', in: 'query', description: 'Unix ms. Default: now' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const { start, end } = timeRange(query, { defaultSpan: 30 * DAY, align: HOUR, openEnd: true, now: now() });
         const body = { type: 'userNonFundingLedgerUpdates', user, startTime: start };
@@ -635,7 +634,7 @@ function routes({ hl, now, feed, runtime, startedAt, wsUrl }) {
         { name: 'address', in: 'path', required: true, example: '0x…' },
         { name: 'window', in: 'query', description: PORTFOLIO_WINDOWS.join(', '), example: 'month' },
       ],
-      async handler({ params, query }) {
+      async handler({ params, query, hl }) {
         const user = parseAddress(params.address);
         const window = query.get('window') || 'month';
         if (!PORTFOLIO_WINDOWS.includes(window)) throw invalid(`window must be one of ${PORTFOLIO_WINDOWS.join(', ')}`);
@@ -683,6 +682,39 @@ function createClientLimiter({ ratePerSec, burst, now }) {
   };
 }
 
+/**
+ * Hyperliquid weight each client has caused in the last minute. Request-count
+ * limits alone do not protect the shared budget: one wallet-fills page costs
+ * 120 weight, so a few requests per second from one client could spend it all.
+ */
+function createClientQuota({ perMin, now }) {
+  const clients = new Map();
+  return function payerFor(key) {
+    return {
+      reserve(weight) {
+        const cutoff = now() - 60_000;
+        const entries = (clients.get(key) ?? []).filter((e) => e.t > cutoff && e.w > 0);
+        const used = entries.reduce((sum, e) => sum + e.w, 0);
+        if (used + weight > perMin && used > 0) {
+          let freed = used;
+          const next = entries.find((e) => { freed -= e.w; return freed + weight <= perMin; }) ?? entries.at(-1);
+          const problem = new ApiProblem('rate_limited', `This client has used its share of upstream capacity (${perMin} Hyperliquid weight per minute). Cached and live-stream data stay available.`);
+          problem.retryAfterMs = Math.max(1_000, next.t + 60_000 - now());
+          throw problem;
+        }
+        const entry = { t: now(), w: weight };
+        entries.push(entry);
+        clients.set(key, entries);
+        if (clients.size > 10_000) for (const [k, list] of clients) if (!list.some((e) => e.t > cutoff)) clients.delete(k);
+        return entry;
+      },
+      settle(entry, weight) {
+        if (entry) entry.w = weight;
+      },
+    };
+  };
+}
+
 function requestId() {
   if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -692,8 +724,7 @@ function requestId() {
  * Create the API handler. `env` holds configuration (see config.js).
  * Returns { handle(request) → Promise<Response | null>, catalog }.
  * `handle` returns null for paths outside /v1 so the host can serve assets.
- */
-/**
+ *
  * `openSocket(url)` enables the Hyperliquid WebSocket feed (pass
  * openStandardSocket under Node, openWorkersSocket in a Durable Object).
  * `runtime` labels where this instance runs, for /v1/health and /v1/status.
@@ -714,8 +745,9 @@ export function createApi({ env = {}, fetchImpl = globalThis.fetch, now = () => 
   const feed = openSocket && config.wsEnabled && !configError
     ? createMarketFeed({ url: config.wsUrl, logger: log, openSocket, now, options: { maxSubscriptions: config.wsMaxSubscriptions, ...feedOptions } })
     : null;
-  const table = routes({ hl, now, feed, runtime, startedAt, wsUrl: config.wsUrl }).map(compile);
+  const table = routes({ hl, now, feed, runtime, startedAt }).map(compile);
   const limiter = createClientLimiter({ ratePerSec: config.clientRatePerSec, burst: config.clientBurst, now });
+  const payerFor = createClientQuota({ perMin: config.clientWeightPerMin, now });
 
   const catalog = {
     version: API_VERSION,
@@ -725,9 +757,11 @@ export function createApi({ env = {}, fetchImpl = globalThis.fetch, now = () => 
     limits: {
       client_rate_per_sec: config.clientRatePerSec,
       client_burst: config.clientBurst,
+      client_weight_per_min: config.clientWeightPerMin,
       upstream_weight_budget_per_min: config.weightBudgetPerMin,
       upstream_timeout_ms: config.timeoutMs,
       upstream_max_retries: config.maxRetries,
+      upstream_deadline_ms: config.deadlineMs,
     },
   };
 
@@ -759,7 +793,7 @@ export function createApi({ env = {}, fetchImpl = globalThis.fetch, now = () => 
       ...(isProblem ? error.extra : {}),
     };
     const headers = { ...baseHeaders(id), 'content-type': 'application/problem+json; charset=utf-8', ...extraHeaders };
-    if (isUpstream && error.retryAfterMs) headers['retry-after'] = String(Math.ceil(error.retryAfterMs / 1000));
+    if (error.retryAfterMs) headers['retry-after'] = String(Math.ceil(error.retryAfterMs / 1000));
     return new Response(JSON.stringify(body, null, 2), { status, headers });
   }
 
@@ -806,7 +840,9 @@ export function createApi({ env = {}, fetchImpl = globalThis.fetch, now = () => 
         }
         if (!route) throw new ApiProblem('not_found', `No endpoint ${url.pathname}. See /v1/endpoints.`);
         const params = Object.fromEntries(route.names.map((name, i) => [name, match[i + 1]]));
-        const result = await route.handler({ params, query: url.searchParams });
+        const payer = payerFor(clientKey);
+        const clientHl = { info: (body, options) => hl.info(body, { ...options, payer }), snapshot: hl.snapshot };
+        const result = await route.handler({ params, query: url.searchParams, hl: clientHl });
         const sources = result.sources ?? [];
         const oldest = sources.reduce((min, s) => Math.min(min, s.fetchedAt), Infinity);
         const viaWs = sources.some((s) => s.via === 'websocket');

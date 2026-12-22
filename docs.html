@@ -36,8 +36,22 @@
         </div>
         <a class="btn btn--ghost btn--sm hide-sm" href="./index.html">← Site</a>
         <a class="btn btn--primary btn--sm" href="./console.html">Open console</a>
+        <button class="menu-btn" type="button" data-menu-toggle aria-expanded="false" aria-controls="mobile-nav" aria-label="Open menu">
+          <span></span><span></span>
+        </button>
       </div>
     </div>
+    <nav class="mobile-nav" id="mobile-nav" data-mobile-nav aria-label="Mobile">
+      <a href="./index.html">Home</a>
+      <a href="./index.html#playground">Playground</a>
+      <a href="./console.html">Console</a>
+      <a href="#quickstart">Quickstart</a>
+      <a href="#errors">Errors</a>
+      <a href="#limits">Rate limits and caching</a>
+      <a href="#reference">Endpoint reference</a>
+      <a href="#unavailable">Unavailable data</a>
+      <a href="#operations">Configuration and deploy</a>
+    </nav>
   </header>
 
   <div class="doc-shell wrap">
@@ -141,7 +155,7 @@
             <tbody>
               <tr><th scope="row">source</th><td>The upstream the data came from: <code>https://api.hyperliquid.xyz/info</code> or <code>wss://api.hyperliquid.xyz/ws</code>.</td></tr>
               <tr><th scope="row">delivery</th><td><code>rest</code>, <code>websocket</code> (live subscription; header <code>x-cache: LIVE</code>) or <code>local</code> (no upstream data).</td></tr>
-              <tr><th scope="row">upstream_types</th><td>The Hyperliquid request types behind this response, e.g. <code>l2Book</code> or <code>ws:l2Book</code>.</td></tr>
+              <tr><th scope="row">upstream_types</th><td>The Hyperliquid request types behind this response, e.g. <code>recentTrades</code> or <code>ws:trades</code>.</td></tr>
               <tr><th scope="row">fetched_at</th><td>REST: when the oldest upstream response used here was received. WebSocket: when the subscription last showed activity (data or heartbeat), i.e. the time the data is known to be current.</td></tr>
               <tr><th scope="row">cached / age_ms</th><td>Whether every upstream response came from the short-lived cache, and how old the oldest one is.</td></tr>
               <tr><th scope="row">upstream_ms</th><td>Upstream round-trip time of the slowest request (0 when cached).</td></tr>
@@ -171,11 +185,11 @@
               <tr id="error-invalid_parameter"><td class="mono">400</td><td class="mono">invalid_parameter</td><td>A parameter is missing, malformed or out of range. Not retried.</td></tr>
               <tr id="error-not_found"><td class="mono">404</td><td class="mono">not_found</td><td>Unknown route, market or dex. Markets are checked against Hyperliquid’s own metadata.</td></tr>
               <tr id="error-method_not_allowed"><td class="mono">405</td><td class="mono">method_not_allowed</td><td>Only GET (and OPTIONS for CORS) is supported.</td></tr>
-              <tr id="error-rate_limited"><td class="mono">429</td><td class="mono">rate_limited</td><td>Client rate limit exceeded. Wait for <code>retry-after</code> seconds.</td></tr>
+              <tr id="error-rate_limited"><td class="mono">429</td><td class="mono">rate_limited</td><td>Too many requests, or this client used its share of upstream capacity (see <a href="#limits">Rate limits</a>). Wait for <code>retry-after</code> seconds.</td></tr>
               <tr id="error-upstream_error"><td class="mono">502</td><td class="mono">upstream_error</td><td>Hyperliquid answered with a non-2xx status after retries.</td></tr>
               <tr id="error-upstream_unreachable"><td class="mono">502</td><td class="mono">upstream_unreachable</td><td>Network failure reaching Hyperliquid after retries.</td></tr>
-              <tr id="error-upstream_invalid"><td class="mono">502</td><td class="mono">upstream_invalid</td><td>Hyperliquid returned a body that isn’t JSON.</td></tr>
-              <tr id="error-upstream_rate_limited"><td class="mono">503</td><td class="mono">upstream_rate_limited</td><td>Hyperliquid returned 429 after retries.</td></tr>
+              <tr id="error-upstream_invalid"><td class="mono">502</td><td class="mono">upstream_invalid</td><td>Hyperliquid returned an empty body or one that isn’t JSON, also after retries.</td></tr>
+              <tr id="error-upstream_rate_limited"><td class="mono">503</td><td class="mono">upstream_rate_limited</td><td>Hyperliquid is rate limiting this server. All upstream calls pause for a growing cooldown (2–30 s); <code>retry-after</code> says how long.</td></tr>
               <tr id="error-upstream_budget"><td class="mono">503</td><td class="mono">upstream_budget</td><td>This server’s own Hyperliquid weight budget is spent; <code>retry-after</code> says when it frees up.</td></tr>
               <tr id="error-upstream_timeout"><td class="mono">504</td><td class="mono">upstream_timeout</td><td>Hyperliquid did not answer within the timeout on every attempt.</td></tr>
               <tr id="error-config_error"><td class="mono">500</td><td class="mono">config_error</td><td>The deployment has an invalid environment variable (or a missing Durable Object binding); the detail names it.</td></tr>
@@ -194,14 +208,15 @@
       <section class="doc-section" id="limits">
         <p class="eyebrow">Using the API</p>
         <h1>Rate limits and caching</h1>
-        <p class="doc-lede">Two limits protect the service: a per-client token bucket, and a weight budget that keeps this server inside Hyperliquid’s documented 1200 weight per minute per IP.</p>
+        <p class="doc-lede">Three limits protect the service: a per-client request rate, a per-client share of upstream weight, and a total weight budget that keeps this server inside Hyperliquid’s documented 1200 weight per minute per IP. Cached and streamed responses use no weight.</p>
         <div class="table-wrap">
           <table class="table table--kv">
             <tbody data-limits><tr><td>Loading limits…</td></tr></tbody>
           </table>
         </div>
         <h2>Live data over WebSocket</h2>
-        <p>Order books (full precision), the latest trades, the latest candles (no <code>start_time</code>/<code>end_time</code>) and mids are kept current over one Hyperliquid WebSocket connection, which costs no REST weight. Subscriptions start on the first request for a market and stop after 10 minutes without requests. Data is served from the WebSocket only while the socket is healthy and the subscription is acknowledged; trades and candles also need a REST snapshot requested after that acknowledgement, so nothing in between is missing. Otherwise the response comes from REST — never from a stale stream.</p>
+        <p>The latest trades and the latest candles (no <code>start_time</code>/<code>end_time</code>, up to 600) are kept current over one Hyperliquid WebSocket connection, which costs no REST weight. Trades arrive about 0.4 s after they happen. A subscription starts on the first request for a market and stops after 10 minutes without requests. Data is served from the stream only while the socket is healthy, the subscription is acknowledged, and history was filled by a REST snapshot requested after that acknowledgement. When the connection drops, everything received on it is discarded and responses come from REST until the stream is complete again.</p>
+        <p>Order books and mids always come from REST. Hyperliquid pushes its book channel only about every 18 s and its mids about every 12 s (measured December 2026), so the stream would be staler than a request.</p>
         <h2>Upstream weights</h2>
         <p>Per Hyperliquid’s documentation: <code>l2Book</code>, <code>allMids</code>, <code>clearinghouseState</code>, <code>spotClearinghouseState</code> and <code>exchangeStatus</code> weigh 2; other info requests weigh 20; <code>recentTrades</code>, <code>userFills</code>, <code>fundingHistory</code>, <code>userFunding</code> and similar add 1 per 20 rows returned; <code>candleSnapshot</code> adds 1 per 60 candles.</p>
         <h2>Cache lifetimes</h2>
@@ -209,8 +224,8 @@
           <table class="table">
             <thead><tr><th scope="col">Data</th><th scope="col" class="num">TTL</th></tr></thead>
             <tbody>
-              <tr><td>Mids, order books</td><td class="num mono">1 s</td></tr>
-              <tr><td>Trades, account state, positions, open orders</td><td class="num mono">3 s</td></tr>
+              <tr><td>Order books; mids (Hyperliquid itself refreshes mids only about every 12 s)</td><td class="num mono">1 s</td></tr>
+              <tr><td>Trades (when not streamed), account state, positions, open orders</td><td class="num mono">3 s</td></tr>
               <tr><td>Perp market contexts (<code>/v1/markets</code>, <code>/v1/markets/{coin}</code>)</td><td class="num mono">5 s</td></tr>
               <tr><td>Candles, spot markets, fills (a full fills page costs 120 weight)</td><td class="num mono">10 s</td></tr>
               <tr><td>Funding history, user funding, ledger, portfolio</td><td class="num mono">60 s</td></tr>
@@ -252,17 +267,21 @@
               <tr><td class="mono">HL_INFO_URL</td><td class="mono">https://api.hyperliquid.xyz/info</td><td>Upstream info endpoint (https only).</td></tr>
               <tr><td class="mono">HL_TIMEOUT_MS</td><td class="mono">8000</td><td>Timeout per upstream attempt.</td></tr>
               <tr><td class="mono">HL_MAX_RETRIES</td><td class="mono">2</td><td>Retries for network errors, timeouts, 429 and 5xx.</td></tr>
+              <tr><td class="mono">HL_DEADLINE_MS</td><td class="mono">12000</td><td>Total time a request may spend on Hyperliquid including retries. Keep it below the pages’ 15 s timeout.</td></tr>
               <tr><td class="mono">HL_RETRY_BASE_MS</td><td class="mono">250</td><td>Base for exponential backoff with jitter.</td></tr>
               <tr><td class="mono">HL_WEIGHT_BUDGET_PER_MIN</td><td class="mono">900</td><td>Upstream weight budget (Hyperliquid allows 1200/min/IP).</td></tr>
               <tr><td class="mono">HL_WEIGHT_MAX_WAIT_MS</td><td class="mono">3000</td><td>How long a request may wait for budget before 503.</td></tr>
               <tr><td class="mono">CLIENT_RATE_PER_SEC</td><td class="mono">5</td><td>Token refill rate per client IP.</td></tr>
               <tr><td class="mono">CLIENT_BURST</td><td class="mono">20</td><td>Bucket size per client IP.</td></tr>
+              <tr><td class="mono">CLIENT_WEIGHT_PER_MIN</td><td class="mono">600</td><td>Hyperliquid weight one client IP may cause per minute. A full wallet-fills page costs 120.</td></tr>
+              <tr><td class="mono">CACHE_MAX_BYTES</td><td class="mono">10000000</td><td>Size limit of the response cache in characters of upstream JSON.</td></tr>
               <tr><td class="mono">CACHE_MAX_ENTRIES</td><td class="mono">500</td><td>LRU size of the response cache (0 disables it).</td></tr>
               <tr><td class="mono">CORS_ALLOW_ORIGIN</td><td class="mono">*</td><td>Value of <code>access-control-allow-origin</code>.</td></tr>
               <tr><td class="mono">LOG_LEVEL</td><td class="mono">info</td><td>debug, info, warn or error. Logs are one JSON object per line; 5xx responses log at warn with their error code.</td></tr>
               <tr><td class="mono">HL_WS_URL</td><td class="mono">wss://api.hyperliquid.xyz/ws</td><td>Hyperliquid WebSocket (wss only).</td></tr>
               <tr><td class="mono">HL_WS_ENABLED</td><td class="mono">true</td><td>false serves everything over REST.</td></tr>
               <tr><td class="mono">HL_WS_MAX_SUBSCRIPTIONS</td><td class="mono">200</td><td>Cap on live subscriptions (Hyperliquid allows 1000 per IP). Beyond it requests use REST.</td></tr>
+              <tr><td class="mono">GATEWAY_ENABLED</td><td class="mono">true</td><td>Cloudflare only: emergency switch. false answers inside each Worker isolate over REST, without the Durable Object.</td></tr>
               <tr><td class="mono">GATEWAY_LOCATION_HINT</td><td class="mono">apac</td><td>Cloudflare only: where the gateway Durable Object is created (first creation only).</td></tr>
               <tr><td class="mono">HOST / PORT</td><td class="mono">127.0.0.1 / 4173</td><td>Node server only (<code>npm start</code>, VM). Use 0.0.0.0 only when exposing the port directly.</td></tr>
               <tr><td class="mono">TRUST_PROXY</td><td class="mono">0</td><td>Node server only. 1 = take the client IP from <code>X-Forwarded-For</code> set by your reverse proxy; 0 = use the TCP peer, so clients can’t spoof the rate-limit key.</td></tr>

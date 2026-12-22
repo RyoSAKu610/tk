@@ -70,6 +70,24 @@ export function showError(host, error, { title = 'Request failed', retry = null 
   if (retry) host.querySelector('[data-retry]').addEventListener('click', retry);
 }
 
+/**
+ * Run `fn` every `ms` while the tab is visible, never overlapping itself. When
+ * the tab becomes visible again after missing a turn it runs right away, so a
+ * returning user does not look at old numbers.
+ */
+export function poll(ms, fn) {
+  let running = false;
+  let last = Date.now();
+  const run = async () => {
+    if (running || document.hidden) return;
+    running = true;
+    last = Date.now();
+    try { await fn(); } finally { running = false; }
+  };
+  setInterval(run, ms);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last >= ms) run(); });
+}
+
 /** Small "fetched at / cached" line for a response meta. */
 export function provenance(meta, elapsedMs = null) {
   if (!meta) return '';

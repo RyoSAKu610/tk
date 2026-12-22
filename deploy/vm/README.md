@@ -58,8 +58,9 @@ sudo -E bash deploy/vm/setup.sh --install-service
 | `CLIENT_RATE_PER_SEC` / `CLIENT_BURST` | `5` / `20` | クライアントIPごとのトークンバケット |
 
 ## 知っておくこと
-- **板・直近の約定・最新のローソク足・mids は Hyperliquid の WebSocket で常時購読**し、メモリから返します(REST の重みなし)。2026-12-15 の実測では、ブラウザ12画面・7銘柄で定常 105 weight/分、起動直後の12秒間で 580/分でした。新しい銘柄が開かれるたびに初回だけ約60 weight かかります。予算 900 を超えた分は `503 upstream_budget` になります(偽データは出しません)。
-- ウォレット系(約定履歴は1回120 weight)は REST のままです。多数のウォレットを同時に見る使い方は予算を消費します。
+- **直近の約定と最新のローソク足は Hyperliquid の WebSocket で常時購読**し、メモリから返します(REST の重みなし)。板・mids・相場一覧は REST です(板は 1回 2 weight)。予算 900/分を超えた分は `503 upstream_budget` になります(偽データは出しません)。
+- ウォレット系(約定履歴は1回120 weight)は REST のままです。1人の利用者が使える重みは `CLIENT_WEIGHT_PER_MIN`(既定 600/分)で頭打ちになります。
+- 動かし始めたら `npm run soak -- http://127.0.0.1:4173 10` で、10分間使い続けながら公式と突き合わせる運用テストができます。
 - VM は常駐プロセスなので、キャッシュ・レート制限・WebSocket が全リクエストで共有されます(Workers 版は Durable Object `ApiGateway` で同じ形にしています)。
 - 作業環境に外向きプロキシがある場合(Claude Code のクラウド環境など)、Node の `fetch` にプロキシを使わせるには `NODE_USE_ENV_PROXY=1` が必要です。普通の VM では不要です。
 - Cloudflare Workers 版(https://tk.monokuma3910.workers.dev)は、main への push で自動デプロイされ続けます。VM を本番にするなら、Cloudflare 側の Git 連携をどうするか決めてください。

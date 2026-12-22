@@ -7,6 +7,10 @@
  * cache, Hyperliquid weight budget and client rate limiter (measured in
  * production: 20 consecutive requests reached at least 6 isolates), so none of them
  * held globally. The gateway also owns the single Hyperliquid WebSocket feed.
+ *
+ * Emergency switch: GATEWAY_ENABLED=false answers `/v1` inside each isolate over
+ * REST only. Use it instead of reverting the code: once the ApiGateway class has
+ * been deployed, Cloudflare cannot roll back to a version without it.
  */
 
 import { createApi } from '../server/api.js';
@@ -26,6 +30,9 @@ function problem(status, code, title, detail, extraHeaders = {}) {
     },
   });
 }
+
+/** Used only while GATEWAY_ENABLED=false. */
+let isolateApi = null;
 
 /** The single API instance. Its in-memory state lives as long as the object stays loaded. */
 export class ApiGateway {
@@ -49,6 +56,12 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname !== '/v1' && !pathname.startsWith('/v1/')) return env.ASSETS.fetch(request);
 
+    const enabled = String(env.GATEWAY_ENABLED ?? 'true').toLowerCase();
+    if (enabled === 'false') {
+      isolateApi ??= createApi({ env, fetchImpl: (...args) => fetch(...args), runtime: 'cloudflare-isolate' });
+      return isolateApi.handle(request);
+    }
+    if (enabled !== 'true') return problem(500, 'config_error', 'Server misconfigured', 'GATEWAY_ENABLED must be true or false');
     if (!env.API_GATEWAY) {
       return problem(500, 'config_error', 'Server misconfigured', 'The API_GATEWAY Durable Object binding is missing from wrangler.jsonc');
     }

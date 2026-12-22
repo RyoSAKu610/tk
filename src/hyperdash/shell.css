@@ -233,3 +233,15 @@
 .ref-try pre { max-height: 360px; overflow: auto; }
 .ref-params { width: 100%; margin-top: 8px; font-size: 12px; }
 .ref-params th, .ref-params td { padding: 6px 10px; }
+
+/* ------------------------------------------------------------- phones */
+
+@media (max-width: 620px) {
+  /* Console and docs are in the menu; the buttons pushed the menu off screen. */
+  .site-header__tools > .btn { display: none; }
+  .live-feed__head { flex-wrap: wrap; }
+  .live-feed__label { white-space: nowrap; }
+  .live-feed__hint { white-space: normal; }
+}
+/* Provenance chips are sentences: wrap instead of running out of the panel. */
+.panel__head .chip { max-width: 100%; white-space: normal; border-radius: var(--radius-sm); }

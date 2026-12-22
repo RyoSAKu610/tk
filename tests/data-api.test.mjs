@@ -308,6 +308,16 @@ test('the Worker sends every /v1 request to one gateway object and everything el
   assert.ok(ns.calls.hints.every((hint) => hint === 'apac'));
 });
 
+test('GATEWAY_ENABLED=false answers without the Durable Object, as the rollback path', async () => {
+  const ns = fakeNamespace();
+  const env = { API_GATEWAY: ns, GATEWAY_ENABLED: 'false', ASSETS: { fetch: async () => new Response('asset') } };
+  const health = await (await worker.fetch(new Request('https://example.workers.dev/v1/health'), env)).json();
+  assert.equal(health.data.runtime, 'cloudflare-isolate');
+  assert.equal(ns.calls.ids.length, 0);
+  const typo = await worker.fetch(new Request('https://example.workers.dev/v1/health'), { ...env, GATEWAY_ENABLED: 'off' });
+  assert.equal(typo.status, 500);
+});
+
 test('the Worker reports a missing binding or an unavailable gateway instead of answering on its own', async () => {
   const assets = { fetch: async () => new Response('asset') };
   const missing = await worker.fetch(new Request('https://example.workers.dev/v1/markets'), { ASSETS: assets });
@@ -405,4 +415,78 @@ test('unknown dexs are 404 and never sent upstream; malformed coin encoding is 4
   assert.equal(bad.status, 400);
   assert.equal(bad.body.code, 'invalid_parameter');
   assert.equal(bad.response.headers.get('x-content-type-options'), 'nosniff');
+});
+
+/* ------------------------------------------------------------------ operational limits */
+
+test('an empty (null) body from Hyperliquid is retried and then reported, never turned into a 500', async () => {
+  const { get, calls } = makeApi({ ...marketRoutes, metaAndAssetCtxs: () => json(null, 200) }, { HL_MAX_RETRIES: '1' });
+  const { status, body } = await get('/v1/markets');
+  assert.equal(status, 502);
+  assert.equal(body.code, 'upstream_invalid');
+  assert.match(body.detail, /no data for metaAndAssetCtxs/);
+  assert.equal(calls.filter((c) => c.type === 'metaAndAssetCtxs').length, 2);
+});
+
+test('after HTTP 429 all calls pause instead of hammering Hyperliquid', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const { get, calls } = makeApi({ exchangeStatus: () => json({ error: 'slow down' }, 429), allMids: () => ({ BTC: '1' }) }, { HL_MAX_RETRIES: '2', HL_WEIGHT_MAX_WAIT_MS: '0' }, clock);
+  const first = await get('/v1/status');
+  assert.equal(first.status, 503);
+  assert.equal(first.body.code, 'upstream_rate_limited');
+  assert.ok(Number(first.response.headers.get('retry-after')) >= 1);
+  const sent = calls.length;
+  const other = await get('/v1/markets/mids');
+  assert.equal(other.status, 503, 'another endpoint is refused locally during the cooldown');
+  assert.equal(calls.length, sent);
+  clock.t += 31_000;
+  assert.equal((await get('/v1/markets/mids')).status, 200, 'recovers after the cooldown');
+});
+
+test('retries stop before the overall deadline so clients see our error, not their own timeout', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const start = clock.t;
+  const api = createApi({
+    env: { HL_TIMEOUT_MS: '8000', HL_MAX_RETRIES: '5' }, logger: silentLogger, now: () => clock.t, sleep: async (ms) => { clock.t += ms; },
+    fetchImpl: async () => { clock.t += 7_000; throw new TypeError('fetch failed'); },
+  });
+  const r = await api.handle(new Request('http://local/v1/status'));
+  assert.equal(r.status, 502);
+  assert.ok(clock.t - start <= 15_000, `took ${clock.t - start} ms`);
+});
+
+test('one client cannot spend the shared Hyperliquid budget; cached data and other clients are unaffected', async () => {
+  const wallet = (i) => `0x${String(i).padStart(40, '0')}`;
+  const fills = Array.from({ length: 2000 }, (_, i) => ({ coin: 'BTC', px: '1', sz: '1', side: 'B', time: i, dir: 'Buy', tid: i }));
+  const { get, api } = makeApi({ ...marketRoutes, userFills: () => fills }, { CLIENT_BURST: '100', CLIENT_WEIGHT_PER_MIN: '300' });
+  const greedy = { 'cf-connecting-ip': '203.0.113.1' };
+  assert.equal((await get(`/v1/accounts/${wallet(1)}/fills`, greedy)).status, 200);   // 120 weight each
+  assert.equal((await get(`/v1/accounts/${wallet(2)}/fills`, greedy)).status, 200);
+  const refused = await get(`/v1/accounts/${wallet(3)}/fills`, greedy);
+  assert.equal(refused.status, 429);
+  assert.equal(refused.body.code, 'rate_limited');
+  assert.equal(refused.response.headers.get('retry-after'), '60');
+  assert.equal((await get(`/v1/accounts/${wallet(1)}/fills`, greedy)).status, 200, 'cached page is free');
+  assert.equal((await get(`/v1/accounts/${wallet(3)}/fills`, { 'cf-connecting-ip': '203.0.113.2' })).status, 200);
+  assert.ok(api.client.snapshot().weightUsedLastMinute <= 400);
+});
+
+test('the cache is bounded by size and forgets expired entries', async () => {
+  const clock = { t: 1_800_000_000_000 };
+  const wallet = (i) => `0x${String(i).padStart(40, '0')}`;
+  const big = Array.from({ length: 1000 }, (_, i) => ({ coin: 'BTC', px: '1', sz: '1', side: 'B', time: i, dir: 'x'.repeat(40), tid: i }));
+  const { get, api } = makeApi({ userFills: () => big }, { CLIENT_BURST: '100', CLIENT_WEIGHT_PER_MIN: '100000', CACHE_MAX_BYTES: '300000' }, clock);
+  for (let i = 0; i < 5; i += 1) assert.equal((await get(`/v1/accounts/${wallet(i)}/fills`)).status, 200);
+  assert.ok(api.client.snapshot().cacheBytes <= 300_000);
+  clock.t += 20_000;
+  await get(`/v1/accounts/${wallet(9)}/fills`);
+  assert.equal(api.client.snapshot().cacheEntries, 1);
+});
+
+test('book and mids are served from REST: the WebSocket pushes them too rarely to be current', async () => {
+  const { get } = makeApi({ ...marketRoutes, allMids: () => ({ BTC: '1' }), l2Book: () => ({ coin: 'BTC', time: 7, levels: [[{ px: '1', sz: '1', n: 1 }], [{ px: '2', sz: '1', n: 1 }]] }) });
+  for (const path of ['/v1/markets/BTC/book', '/v1/markets/mids']) {
+    const { body } = await get(path);
+    assert.equal(body.meta.delivery, 'rest', path);
+  }
 });

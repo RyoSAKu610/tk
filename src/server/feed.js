@@ -1,48 +1,70 @@
 /**
- * Live market feed over the official Hyperliquid WebSocket
- * (wss://api.hyperliquid.xyz/ws).
+ * Live trades and candles over the official Hyperliquid WebSocket
+ * (wss://api.hyperliquid.xyz/ws). Subscriptions cost no REST weight.
  *
- * WebSocket subscriptions carry no REST weight, so hot, frequently polled data
- * (trades, L2 books, mids) is served from here instead of the info endpoint.
- * The feed never invents data: a value is only served while
- *   - the socket is open and has shown activity recently (data or pong), and
+ * Only event-driven channels are used. Measured 2026-12-22: trades arrive about
+ * 0.4 s after they happen and candles are pushed every ~0.4 s, but `l2Book` is
+ * pushed only every ~18 s (`fast: true` has 5 levels) and `allMids` every ~12 s,
+ * so books and mids are served from REST instead.
+ *
+ * The feed never vouches for data it cannot prove current. A value is served only while
+ *   - the socket is open and has shown activity recently (data or pong),
  *   - the subscription was acknowledged on the *current* connection, and
- *   - (trades) the trade list was seeded by a REST snapshot taken after that
- *     acknowledgement, so no trades can be missing in between.
- * Otherwise get*() returns null and the caller uses the REST endpoint.
- *
- * Subscriptions are created on demand, dropped after `idleMs` without reads,
- * and capped at `maxSubscriptions` (Hyperliquid allows 1000 per IP).
+ *   - history was seeded by a REST snapshot requested after that acknowledgement.
+ * Everything received on a connection is discarded when it drops, because
+ * trades or candle updates may have been missed in between. In all other cases
+ * trades()/candles() return null and the caller uses REST.
  */
 
 const DEFAULTS = Object.freeze({
   maxSubscriptions: 200,
   idleMs: 10 * 60_000,
-  pingMs: 30_000,
+  /** At capacity, a subscription unread for this long may be replaced. */
+  evictIdleMs: 60_000,
+  pingMs: 10_000,
+  ackTimeoutMs: 5_000,
+  connectTimeoutMs: 10_000,
   reconnectBaseMs: 1_000,
   reconnectMaxMs: 30_000,
-  connectTimeoutMs: 10_000,
+  /** A connection that lived this long counts as stable and resets the backoff. */
+  stableMs: 60_000,
+  /** Quarantine after a subscription dropped the socket / was not acknowledged; doubles per repeat. */
+  dropQuarantineMs: 5 * 60_000,
+  timeoutQuarantineMs: 30_000,
+  maxQuarantineMs: 60 * 60_000,
   tradesKeep: 100,
-  candlesKeep: 5000,
+  /** Per coin and interval. Bounds memory (a Durable Object has 128 MB); longer windows use REST. */
+  candlesKeep: 600,
 });
 
+// Hyperliquid drops the whole socket on an invalid subscription. Up to PIPELINE
+// subscriptions are in flight at once; if the socket drops while some are
+// unacknowledged they become suspects and are retried one at a time, so the bad
+// one is identified and quarantined without stalling the others.
+const PIPELINE = 4;
+
 function subKey(sub) {
-  switch (sub.type) {
-    case 'trades': return `trades:${sub.coin}`;
-    case 'l2Book': return `l2Book:${sub.coin}`;
-    case 'allMids': return `allMids:${sub.dex ?? ''}`;
-    case 'candle': return `candle:${sub.coin}:${sub.interval}`;
-    default: throw new Error(`unsupported subscription ${sub.type}`);
-  }
+  if (sub.type === 'trades') return `trades:${sub.coin}`;
+  if (sub.type === 'candle') return `candle:${sub.coin}:${sub.interval}`;
+  return null;
 }
 
-/** Key for a message: which subscription does this payload belong to? */
+/** Which subscription does this payload belong to? */
 function messageKey(channel, data) {
   if (channel === 'trades' && Array.isArray(data) && data[0]?.coin) return `trades:${data[0].coin}`;
-  if (channel === 'l2Book' && data?.coin) return `l2Book:${data.coin}`;
-  if (channel === 'allMids' && data?.mids) return `allMids:${data.dex ?? ''}`;
   if (channel === 'candle' && data?.s && data?.i) return `candle:${data.s}:${data.i}`;
   return null;
+}
+
+/** Subscription named in an error text such as `Already subscribed: {"type":"trades","coin":"BTC"}`. */
+function keyFromError(text) {
+  const json = /(\{.*\})\s*$/.exec(text)?.[1];
+  if (!json) return null;
+  try {
+    return subKey(JSON.parse(json));
+  } catch {
+    return null;
+  }
 }
 
 /** Node 22 and browsers: the standard WebSocket constructor. */
@@ -59,7 +81,7 @@ export async function openStandardSocket(url, { timeoutMs = DEFAULTS.connectTime
 
 /** Cloudflare Workers / Durable Objects: client WebSocket via an Upgrade fetch. */
 export async function openWorkersSocket(url, { fetchImpl = globalThis.fetch } = {}) {
-  const response = await fetchImpl(url.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:'), { headers: { Upgrade: 'websocket' } });
+  const response = await fetchImpl(url.replace(/^wss:/, 'https:'), { headers: { Upgrade: 'websocket' } });
   const ws = response.webSocket;
   if (!ws) throw new Error(`WebSocket upgrade refused: HTTP ${response.status}`);
   ws.accept();
@@ -78,6 +100,8 @@ export function createMarketFeed({
 }) {
   const opts = { ...DEFAULTS, ...options };
   const subs = new Map();
+  const inflight = new Map(); // key -> ack timer
+  let queue = [];
   let socket = null;
   let connecting = null;
   let connectionId = 0;
@@ -91,15 +115,9 @@ export function createMarketFeed({
   let sweepTimer = null;
   let reconnectTimer = null;
   let closed = false;
-  // Hyperliquid drops the whole socket on an invalid subscription. Up to
-  // PIPELINE subscriptions are in flight at once; if the socket drops while some
-  // are unacknowledged, those become suspects and are retried one at a time, so
-  // the bad one is identified and quarantined without stalling the others.
-  const PIPELINE = 4;
-  let queue = [];
-  const inflight = new Map(); // key -> timer
 
   const healthy = () => state === 'open' && lastActivityAt !== null && now() - lastActivityAt < opts.pingMs * 2;
+  const quarantined = (entry) => entry.quarantine !== null && now() < entry.quarantine.until;
 
   function send(message) {
     if (state !== 'open' || !socket) return false;
@@ -112,12 +130,129 @@ export function createMarketFeed({
     }
   }
 
+  /* ---------------------------------------------------------- subscriptions */
+
+  /** Resolve everyone waiting for this subscription's acknowledgement. */
+  function wake(entry, value) {
+    for (const resolve of entry.waiters.splice(0)) resolve(value);
+  }
+
+  function settleInflight(key) {
+    clearTimer(inflight.get(key));
+    inflight.delete(key);
+  }
+
+  function acknowledge(entry) {
+    entry.ackAt = now();
+    entry.suspect = false;
+    entry.quarantine = null;
+    entry.strikes = 0;
+    wake(entry, entry.ackAt);
+    if (inflight.has(entry.key)) settleInflight(entry.key);
+    pump();
+  }
+
+  function quarantine(entry, detail, baseMs) {
+    entry.strikes += 1;
+    const ms = Math.min(opts.maxQuarantineMs, baseMs * 2 ** (entry.strikes - 1));
+    entry.quarantine = { until: now() + ms, detail };
+    // When the quarantine ends it is retried alone.
+    entry.suspect = true;
+    wake(entry, null);
+    logger.warn('feed.subscription_quarantined', { key: entry.key, detail, for_ms: ms });
+  }
+
+  function queueSubscribe(entry) {
+    if (quarantined(entry) || entry.ackAt !== null || queue.includes(entry.key) || inflight.has(entry.key)) return;
+    // Suspects go first so they are isolated before anything else is sent.
+    if (entry.suspect) queue.unshift(entry.key);
+    else queue.push(entry.key);
+    pump();
+  }
+
+  function pump() {
+    while (state === 'open' && queue.length) {
+      const next = subs.get(queue[0]);
+      if (!next || quarantined(next) || next.ackAt !== null) { queue.shift(); continue; }
+      // A suspect is only ever sent alone, and nothing else is sent while it is in flight.
+      const suspectInFlight = [...inflight.keys()].some((key) => subs.get(key)?.suspect);
+      if (suspectInFlight || inflight.size >= PIPELINE || (next.suspect && inflight.size > 0)) return;
+      if (!send({ method: 'subscribe', subscription: next.sub })) return;
+      queue.shift();
+      inflight.set(next.key, setTimer(() => {
+        inflight.delete(next.key);
+        quarantine(next, `no subscription response within ${opts.ackTimeoutMs} ms`, opts.timeoutQuarantineMs);
+        pump();
+      }, opts.ackTimeoutMs));
+    }
+  }
+
+  function drop(entry, event) {
+    if (entry.ackAt !== null) send({ method: 'unsubscribe', subscription: entry.sub });
+    if (inflight.has(entry.key)) settleInflight(entry.key);
+    subs.delete(entry.key);
+    wake(entry, null);
+    logger.info(event, { key: entry.key });
+  }
+
+  function evictLeastRecentlyRead() {
+    let oldest = null;
+    for (const entry of subs.values()) if (!oldest || entry.lastReadAt < oldest.lastReadAt) oldest = entry;
+    if (!oldest || now() - oldest.lastReadAt < opts.evictIdleMs) return false;
+    drop(oldest, 'feed.evicted');
+    pump();
+    return true;
+  }
+
+  /** Register interest; subscribes (and connects) if needed. Returns the entry or null when at capacity. */
+  function ensure(sub) {
+    if (closed) return null;
+    const key = subKey(sub);
+    let entry = subs.get(key);
+    if (!entry) {
+      if (subs.size >= opts.maxSubscriptions && !evictLeastRecentlyRead()) return null;
+      entry = {
+        key, sub, ackAt: null, lastDataAt: null, lastReadAt: now(), value: null, complete: false, seededFrom: null,
+        suspect: false, quarantine: null, strikes: 0, waiters: [],
+      };
+      subs.set(key, entry);
+      ensureSweep();
+    }
+    entry.lastReadAt = now();
+    if (entry.ackAt === null) {
+      if (state === 'open') queueSubscribe(entry);
+      else if (state === 'idle') connect();
+    }
+    return entry;
+  }
+
+  function ensureSweep() {
+    if (sweepTimer || closed) return;
+    sweepTimer = setTimer(function sweep() {
+      sweepTimer = null;
+      for (const entry of [...subs.values()]) if (now() - entry.lastReadAt >= opts.idleMs) drop(entry, 'feed.unsubscribe_idle');
+      closeIfUnused();
+      if (subs.size > 0) ensureSweep();
+    }, 60_000);
+  }
+
+  function closeIfUnused() {
+    if (subs.size > 0 || state === 'connecting') return;
+    if (socket) logger.info('feed.close_idle', {});
+    clearTimer(reconnectTimer);
+    reconnectTimer = null;
+    teardown('idle');
+    state = 'idle';
+  }
+
+  /* ------------------------------------------------------------- connection */
+
   function schedulePing() {
     clearTimer(pingTimer);
     pingTimer = setTimer(function ping() {
       pingTimer = null;
       if (state !== 'open') return;
-      if (lastActivityAt !== null && now() - lastActivityAt >= opts.pingMs * 2) {
+      if (!healthy()) {
         logger.warn('feed.stalled', { silent_ms: now() - lastActivityAt });
         restart('no activity on the socket');
         return;
@@ -127,70 +262,7 @@ export function createMarketFeed({
     }, opts.pingMs);
   }
 
-  function ensureSweep() {
-    if (sweepTimer || closed) return;
-    sweepTimer = setTimer(function sweep() {
-      sweepTimer = null;
-      sweepIdle();
-      if (subs.size > 0 && !closed) sweepTimer = setTimer(sweep, 60_000);
-    }, 60_000);
-  }
-
-  function sweepIdle() {
-    for (const [key, entry] of subs) {
-      if (now() - entry.lastReadAt < opts.idleMs) continue;
-      if (entry.ackAt !== null) send({ method: 'unsubscribe', subscription: entry.sub });
-      subs.delete(key);
-      logger.info('feed.unsubscribe_idle', { key });
-    }
-    if (subs.size === 0 && socket) {
-      logger.info('feed.close_idle', {});
-      teardown('idle');
-      state = 'idle';
-    }
-  }
-
-  /** Resolve everyone waiting for this subscription's acknowledgement. */
-  function wake(entry, value) {
-    const waiters = entry.waiters.splice(0);
-    for (const resolve of waiters) resolve(value);
-  }
-
-  function queueSubscribe(entry) {
-    if (entry.failed || entry.ackAt !== null || queue.includes(entry.key) || inflight.has(entry.key)) return;
-    // Suspects go first so they are isolated before anything else is sent.
-    if (entry.suspect) queue.unshift(entry.key);
-    else queue.push(entry.key);
-    pump();
-  }
-
-  function settleInflight(entry) {
-    clearTimer(inflight.get(entry.key));
-    inflight.delete(entry.key);
-  }
-
-  function pump() {
-    if (state !== 'open') return;
-    while (queue.length) {
-      const next = subs.get(queue[0]);
-      if (!next || next.failed || next.ackAt !== null) { queue.shift(); continue; }
-      // A suspect is only ever sent alone, and nothing else is sent while it is in flight.
-      const suspectInFlight = [...inflight.keys()].some((key) => subs.get(key)?.suspect);
-      if (suspectInFlight || inflight.size >= (next.suspect ? 1 : PIPELINE) || (next.suspect && inflight.size > 0)) return;
-      queue.shift();
-      if (!send({ method: 'subscribe', subscription: next.sub })) return;
-      next.sentAt = now();
-      inflight.set(next.key, setTimer(() => {
-        if (!inflight.has(next.key)) return;
-        inflight.delete(next.key);
-        next.failed = 'no subscription response within 5 s';
-        wake(next, null);
-        logger.warn('feed.subscription_failed', { key: next.key, detail: next.failed });
-        pump();
-      }, 5_000));
-    }
-  }
-
+  /** Forget the connection and everything received on it: updates may be missed from here on. */
   function teardown(reason) {
     clearTimer(pingTimer);
     pingTimer = null;
@@ -202,6 +274,7 @@ export function createMarketFeed({
     socket = null;
     for (const entry of subs.values()) {
       entry.ackAt = null;
+      entry.value = null;
       entry.complete = false;
       entry.seededFrom = null;
       wake(entry, null);
@@ -213,18 +286,91 @@ export function createMarketFeed({
 
   function restart(reason) {
     lastError = { detail: reason, at: now() };
+    failures = connectedAt !== null && now() - connectedAt >= opts.stableMs ? 0 : failures + 1;
     teardown(reason);
-    state = 'backoff';
     scheduleReconnect();
   }
 
   function scheduleReconnect() {
     if (closed || subs.size === 0) { state = 'idle'; return; }
+    state = 'backoff';
+    reconnects += 1;
     clearTimer(reconnectTimer);
     const delay = Math.min(opts.reconnectMaxMs, opts.reconnectBaseMs * 2 ** Math.min(failures, 10));
-    const jittered = Math.round(delay / 2 + random() * delay / 2);
-    reconnectTimer = setTimer(() => { reconnectTimer = null; connect(); }, jittered);
+    reconnectTimer = setTimer(() => { reconnectTimer = null; connect(); }, Math.round(delay / 2 + random() * delay / 2));
   }
+
+  /** openSocket with a deadline in every runtime; a socket that arrives late is closed. */
+  function openWithTimeout() {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimer(() => {
+        settled = true;
+        reject(new Error(`WebSocket connect timed out after ${opts.connectTimeoutMs} ms`));
+      }, opts.connectTimeoutMs);
+      openSocket(url).then((ws) => {
+        clearTimer(timer);
+        if (settled) {
+          try { ws.close(1000, 'late'); } catch { /* ignore */ }
+          return;
+        }
+        settled = true;
+        resolve(ws);
+      }, (error) => {
+        clearTimer(timer);
+        if (!settled) { settled = true; reject(error); }
+      });
+    });
+  }
+
+  function onClose(id, event) {
+    if (id !== connectionId) return;
+    const pending = [...inflight.keys()].map((key) => subs.get(key)).filter((entry) => entry && entry.ackAt === null);
+    if (pending.length === 1 && pending[0].suspect) {
+      quarantine(pending[0], 'Hyperliquid closed the socket right after this subscription', opts.dropQuarantineMs);
+    } else {
+      for (const entry of pending) entry.suspect = true;
+    }
+    logger.warn('feed.closed', { code: event?.code, reason: event?.reason });
+    restart(`socket closed (${event?.code ?? '?'})`);
+  }
+
+  function connect() {
+    if (closed || connecting || state === 'open') return;
+    state = 'connecting';
+    const id = ++connectionId;
+    connecting = (async () => {
+      try {
+        const ws = await openWithTimeout();
+        if (id !== connectionId || closed) {
+          try { ws.close(1000, 'superseded'); } catch { /* ignore */ }
+          return;
+        }
+        socket = ws;
+        state = 'open';
+        connectedAt = now();
+        lastActivityAt = now();
+        ws.addEventListener('message', (event) => onMessage(id, event.data));
+        ws.addEventListener('close', (event) => onClose(id, event));
+        ws.addEventListener('error', (event) => {
+          if (id === connectionId) logger.warn('feed.error', { detail: String(event?.message ?? 'socket error') });
+        });
+        logger.info('feed.connected', { url, subscriptions: subs.size });
+        schedulePing();
+        for (const entry of subs.values()) queueSubscribe(entry);
+        closeIfUnused();
+      } catch (error) {
+        failures += 1;
+        lastError = { detail: String(error?.message ?? error), at: now() };
+        logger.warn('feed.connect_failed', { detail: lastError.detail, failures });
+        scheduleReconnect();
+      } finally {
+        connecting = null;
+      }
+    })();
+  }
+
+  /* --------------------------------------------------------------- messages */
 
   function onMessage(id, raw) {
     if (id !== connectionId) return;
@@ -237,63 +383,33 @@ export function createMarketFeed({
       return;
     }
     const { channel, data } = message;
-    if (channel === 'pong') return;
     if (channel === 'subscriptionResponse') {
-      const sub = data?.subscription;
-      if (!sub) return;
-      let key;
-      try { key = subKey(sub); } catch { return; }
-      const entry = subs.get(key);
-      if (!entry) return;
-      if (data.method === 'subscribe') {
-        entry.ackAt = now();
-        wake(entry, entry.ackAt);
-        entry.suspect = false;
-        if (inflight.has(entry.key)) {
-          settleInflight(entry);
-          pump();
-        }
-      }
+      const entry = data?.method === 'subscribe' ? subs.get(subKey(data.subscription ?? {})) : null;
+      if (entry) acknowledge(entry);
       return;
     }
     if (channel === 'error') {
-      logger.warn('feed.upstream_error', { detail: String(data).slice(0, 300) });
-      // Hyperliquid names the subscription in the error text; mark it failed so callers use REST.
-      for (const entry of subs.values()) {
-        if (typeof data === 'string' && data.includes(JSON.stringify(entry.sub))) entry.failed = String(data).slice(0, 200);
+      const text = String(data);
+      const entry = subs.get(keyFromError(text));
+      if (/^already subscribed/i.test(text)) {
+        if (entry && entry.ackAt === null) acknowledge(entry);
+        return;
+      }
+      if (/^already unsubscribed/i.test(text)) return;
+      logger.warn('feed.upstream_error', { detail: text.slice(0, 300) });
+      if (entry && entry.ackAt === null) {
+        if (inflight.has(entry.key)) settleInflight(entry.key);
+        quarantine(entry, text.slice(0, 200), opts.dropQuarantineMs);
+        pump();
       }
       return;
     }
-    const key = messageKey(channel, data);
-    const entry = key ? subs.get(key) : null;
+    const entry = subs.get(messageKey(channel, data));
     if (!entry) return;
     entry.lastDataAt = now();
-    if (channel === 'trades') {
-      mergeTrades(entry, data);
-    } else if (channel === 'l2Book') {
-      entry.value = data;
-    } else if (channel === 'allMids') {
-      entry.value = data.mids;
-    } else if (channel === 'candle') {
-      // Each message is the full current state of one candle; newest state wins.
-      mergeCandles(entry, [data], now(), true);
-    }
-  }
-
-  function mergeCandles(entry, rows, at, fromWs) {
-    const byT = entry.value ?? new Map();
-    for (const c of rows) {
-      const prev = byT.get(c.t);
-      // A WebSocket update is the newest state of that candle; a REST snapshot
-      // (possibly computed a moment earlier) never overwrites one.
-      if (fromWs || !prev || (!prev.ws && prev.at <= at)) byT.set(c.t, { c, at, ws: Boolean(fromWs) });
-    }
-    if (byT.size > opts.candlesKeep) {
-      const keep = [...byT.keys()].sort((a, b) => a - b).slice(-opts.candlesKeep);
-      const keepSet = new Set(keep);
-      for (const t of byT.keys()) if (!keepSet.has(t)) byT.delete(t);
-    }
-    entry.value = byT;
+    if (channel === 'trades') mergeTrades(entry, data);
+    // Each candle message is the full current state of one candle.
+    else mergeCandles(entry, [data], true);
   }
 
   function mergeTrades(entry, trades) {
@@ -302,162 +418,86 @@ export function createMarketFeed({
     entry.value = [...byTid.values()].sort((a, b) => b.time - a.time || b.tid - a.tid).slice(0, opts.tradesKeep);
   }
 
-  async function connect() {
-    if (closed || connecting || state === 'open') return connecting;
-    state = 'connecting';
-    const id = ++connectionId;
-    connecting = (async () => {
-      try {
-        const ws = await openSocket(url);
-        if (id !== connectionId || closed) {
-          try { ws.close(1000, 'superseded'); } catch { /* ignore */ }
-          return;
-        }
-        socket = ws;
-        state = 'open';
-        connectedAt = now();
-        lastActivityAt = now();
-        failures = 0;
-        ws.addEventListener('message', (event) => onMessage(id, event.data));
-        ws.addEventListener('close', (event) => {
-          if (id !== connectionId) return;
-          const pending = [...inflight.keys()].map((key) => subs.get(key)).filter((e) => e && e.ackAt === null);
-          if (pending.length === 1 && (pending[0].suspect || inflight.size === 1)) {
-            // Sent alone and the socket dropped: this subscription is the cause.
-            const bad = pending[0];
-            bad.failed = 'Hyperliquid closed the socket right after this subscription';
-            wake(bad, null);
-            logger.warn('feed.subscription_failed', { key: bad.key, detail: bad.failed });
-          } else {
-            for (const e of pending) e.suspect = true;
-          }
-          logger.warn('feed.closed', { code: event?.code, reason: event?.reason });
-          restart(`socket closed (${event?.code ?? '?'})`);
-        });
-        ws.addEventListener('error', (event) => {
-          if (id !== connectionId) return;
-          logger.warn('feed.error', { detail: String(event?.message ?? 'socket error') });
-        });
-        logger.info('feed.connected', { url, subscriptions: subs.size });
-        for (const entry of subs.values()) queueSubscribe(entry);
-        schedulePing();
-      } catch (error) {
-        failures += 1;
-        reconnects += 1;
-        lastError = { detail: String(error?.message ?? error), at: now() };
-        logger.warn('feed.connect_failed', { detail: lastError.detail, failures });
-        state = 'backoff';
-        scheduleReconnect();
-      } finally {
-        connecting = null;
-      }
-    })();
-    return connecting;
-  }
-
-  /** Register interest; subscribes (and connects) if needed. Returns the entry or null when at capacity. */
-  function ensure(sub) {
-    if (closed) return null;
-    const key = subKey(sub);
-    let entry = subs.get(key);
-    if (!entry) {
-      if (subs.size >= opts.maxSubscriptions) return null;
-      entry = { key, sub, ackAt: null, sentAt: null, lastDataAt: null, lastReadAt: now(), value: null, complete: false, failed: null, waiters: [] };
-      subs.set(key, entry);
-      if (state === 'open') queueSubscribe(entry);
-      else if (state === 'idle') connect();
-      ensureSweep();
+  function mergeCandles(entry, rows, fromWs) {
+    const byT = entry.value ?? new Map();
+    for (const c of rows) {
+      // A WebSocket update is the newest state of that candle; a REST snapshot
+      // (possibly computed a moment earlier) never overwrites one.
+      if (fromWs || !byT.get(c.t)?.ws) byT.set(c.t, { c, ws: fromWs });
     }
-    entry.lastReadAt = now();
-    return entry;
+    if (byT.size > opts.candlesKeep) {
+      const surplus = [...byT.keys()].sort((a, b) => a - b).slice(0, byT.size - opts.candlesKeep);
+      for (const t of surplus) byT.delete(t);
+    }
+    entry.value = byT;
   }
 
-  function live(entry) {
-    return entry && !entry.failed && entry.ackAt !== null && healthy();
-  }
+  /* ----------------------------------------------------------------- reads */
 
-  /** Time the data is known to be current: the later of its last update and the last socket activity. */
-  function asOf(entry) {
-    return Math.max(entry.lastDataAt ?? 0, lastActivityAt ?? 0, entry.ackAt ?? 0);
-  }
+  const live = (entry) => Boolean(entry) && entry.ackAt !== null && healthy();
+  const canSeed = (entry, requestedAt) => live(entry) && requestedAt >= entry.ackAt;
+  /** Time the data is known to be current: the last sign of life on its connection. */
+  const asOf = (entry) => Math.max(entry.lastDataAt ?? 0, lastActivityAt ?? 0);
 
   return Object.freeze({
-    /** Latest trades (newest first) or null when the feed cannot vouch for completeness. */
+    /** Latest trades (newest first), or null when the feed cannot vouch for completeness. */
     trades(coin) {
       const entry = ensure({ type: 'trades', coin });
       if (!live(entry) || !entry.complete) return null;
       return { rows: entry.value ?? [], asOf: asOf(entry) };
     },
-    /**
-     * Seed the trade list from a REST snapshot. It only counts as complete when
-     * the snapshot was fetched after the subscription was acknowledged.
-     */
+    /** Seed the trade list. Ignored unless the snapshot was requested after the acknowledgement: it could leave a gap. */
     seedTrades(coin, rows, requestedAt) {
       const entry = subs.get(`trades:${coin}`);
-      if (!entry) return;
+      if (!canSeed(entry, requestedAt)) return;
       mergeTrades(entry, rows);
-      if (entry.ackAt !== null && requestedAt >= entry.ackAt && healthy()) entry.complete = true;
+      entry.complete = true;
     },
-    /**
-     * Wait (briefly) until the subscription is acknowledged, so one REST snapshot
-     * requested afterwards can seed it. Resolves to the ack time, or null when the
-     * feed is down, the subscription failed, or the timeout passed.
-     */
-    waitForAck(sub, timeoutMs = 1_500) {
-      const entry = ensure(sub);
-      if (!entry || entry.failed) return Promise.resolve(null);
-      if (entry.ackAt !== null && healthy()) return Promise.resolve(entry.ackAt);
-      if (state !== 'open' && state !== 'connecting') return Promise.resolve(null);
-      return new Promise((resolve) => {
-        let done = false;
-        const finish = (value) => { if (!done) { done = true; resolve(value); } };
-        entry.waiters.push(finish);
-        setTimer(() => finish(null), timeoutMs);
-      });
-    },
-    /**
-     * Candles (oldest first) or null. History comes from a REST snapshot taken
-     * after the subscription was acknowledged; the WebSocket keeps the forming
-     * candle and every newer one current. `oldest` tells the caller how far back
-     * the seeded history reaches.
-     */
+    /** Candles (oldest first), or null. `oldest` is how far back the history is known to be complete. */
     candles(coin, interval) {
       const entry = ensure({ type: 'candle', coin, interval });
       if (!live(entry) || !entry.complete || !entry.value?.size) return null;
       const rows = [...entry.value.values()].map((x) => x.c).sort((a, b) => a.t - b.t);
-      return { rows, oldest: entry.seededFrom ?? rows[0].t, asOf: asOf(entry) };
+      return { rows, oldest: Math.max(entry.seededFrom, rows[0].t), asOf: asOf(entry) };
     },
     seedCandles(coin, interval, rows, requestedAt) {
       const entry = subs.get(`candle:${coin}:${interval}`);
-      if (!entry || !rows.length) return;
-      mergeCandles(entry, rows, requestedAt, false);
-      if (entry.ackAt !== null && requestedAt >= entry.ackAt && healthy()) {
-        const oldest = Math.min(...rows.map((c) => c.t));
-        entry.seededFrom = entry.complete ? Math.min(entry.seededFrom ?? oldest, oldest) : oldest;
-        entry.complete = true;
-      }
+      if (!rows.length || !canSeed(entry, requestedAt)) return;
+      mergeCandles(entry, rows, false);
+      const from = Math.min(...rows.map((c) => c.t));
+      entry.seededFrom = entry.complete ? Math.min(entry.seededFrom, from) : from;
+      entry.complete = true;
     },
-    book(coin) {
-      const entry = ensure({ type: 'l2Book', coin });
-      if (!live(entry) || !entry.value) return null;
-      return { book: entry.value, asOf: asOf(entry) };
-    },
-    mids() {
-      const entry = ensure({ type: 'allMids' });
-      if (!live(entry) || !entry.value) return null;
-      return { mids: entry.value, asOf: asOf(entry) };
+    /** Longest candle window the feed can hold. */
+    maxCandles: opts.candlesKeep,
+    /**
+     * Wait (briefly) until the subscription is acknowledged, so one REST snapshot
+     * requested afterwards can seed it. Resolves to the ack time, or null when the
+     * feed is down, the subscription is quarantined, or the timeout passed.
+     */
+    waitForAck(sub, timeoutMs = 1_500) {
+      const entry = ensure(sub);
+      if (!entry || quarantined(entry)) return Promise.resolve(null);
+      if (live(entry)) return Promise.resolve(entry.ackAt);
+      if (state !== 'open' && state !== 'connecting') return Promise.resolve(null);
+      return new Promise((resolve) => {
+        const timer = setTimer(() => finish(null), timeoutMs);
+        const finish = (value) => { clearTimer(timer); resolve(value); };
+        entry.waiters.push(finish);
+      });
     },
     snapshot() {
+      const all = [...subs.values()];
       return {
         url,
         state,
         healthy: healthy(),
         connected_at: connectedAt,
         last_activity_at: lastActivityAt,
-        subscriptions: subs.size,
+        subscriptions: all.length,
         max_subscriptions: opts.maxSubscriptions,
-        live_subscriptions: [...subs.values()].filter((e) => live(e)).length,
-        failed_subscriptions: [...subs.values()].filter((e) => e.failed).map((e) => ({ key: e.key, detail: e.failed })),
+        live_subscriptions: all.filter(live).length,
+        quarantined: all.filter(quarantined).map((e) => ({ key: e.key, detail: e.quarantine.detail, until: e.quarantine.until })),
         reconnects,
         last_error: lastError,
       };

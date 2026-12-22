@@ -7,7 +7,7 @@
 - 最新の状態・残課題は `HANDOFF.md` の先頭。VM 運用は `deploy/vm/README.md`
 
 ## 構成
-- `src/server/` — API本体。`hyperliquid.js`(上流 REST: タイムアウト・再試行・重み予算・キャッシュ)、`feed.js`(Hyperliquid WebSocket: 板・約定・ローソク足・mids)、`api.js`(`/v1` ルート・正規化・エラー)、`config.js`(環境変数の検証)、`security-headers.js`、`logger.js`
+- `src/server/` — API本体。`hyperliquid.js`(上流 REST: タイムアウト・再試行・重み予算・キャッシュ)、`feed.js`(Hyperliquid WebSocket: 約定・ローソク足のみ)、`api.js`(`/v1` ルート・正規化・エラー)、`config.js`(環境変数の検証)、`security-headers.js`、`logger.js`
 - `src/worker/index.js` — Cloudflare Worker の入口。`/v1` は1つの Durable Object `ApiGateway` に転送する(キャッシュ・予算・制限・WebSocket を全体で共有するため)。`tools/serve.mjs` — Node(ローカル/VM)の入口。どちらも同じ `createApi()` を使う
 - `src/hyperdash/` — フロント(`landing.js`・`docs.js`・`console.js`・`playground.js`・`api-client.js`・`common.js`、CSS とスキン Dash / Terminal)
 - `tests/data-api.test.mjs`・`tests/feed.test.mjs` — API と WebSocket フィードのユニットテスト。`tools/verify-live.mjs` — 実データでの E2E(26項目、WebSocket 配信の確認を含む)。`.github/workflows/ci.yml`(CI)・`monitor.yml`(毎時の本番監視)
@@ -16,6 +16,7 @@
 - `npm test` — ユニットテスト+ビルド(全件 pass が前提)
 - `npm run dev` — http://127.0.0.1:4173 でサイト+`/v1`
 - `npm run verify:live -- <URL>` — 実データ E2E。変更後は必ずローカルと本番の両方で流す
+- `npm run soak -- <URL> [分]` — 運用テスト。一定時間使い続け、板の鮮度・約定の欠け・ローソク足の一致を公式と突き合わせる
 - `npx wrangler deploy --dry-run` — Worker のバンドル確認
 - `npx wrangler dev` — Workers ランタイム(Durable Object 込み)をローカルで起動し、そこに `verify:live` を流せる(新しめの wrangler はプロキシ経由で外部に出られる)
 - 外向きプロキシのある環境では Node の fetch に `NODE_USE_ENV_PROXY=1` が必要
@@ -31,6 +32,9 @@
 
 ## 注意点
 - Hyperliquid の上限は IP あたり 1200 weight/分。上流呼び出しを増やす変更をしたら、`/v1/status` の `weightUsedLastMinute` で消費を測る(2026-12-15 実測: ブラウザ12画面・7銘柄で定常 105/分、起動直後 580/分)
-- WebSocket から返すのは「ソケット健全・購読受理済み・(約定/ローソク足は)受理後の REST で seed 済み」のときだけ。この条件を緩めない。無効な購読を送ると Hyperliquid は接続ごと切るので、購読前にコイン名を検証する
+- WebSocket から返すのは「ソケット健全・購読受理済み・受理後の REST で seed 済み」のときだけ。切断したら受信済みデータは全部捨てる。この条件を緩めない。無効な購読を送ると Hyperliquid は接続ごと切るので、購読前にコイン名を検証する
+- **板と mids を WebSocket に移さない。** Hyperliquid の配信は `l2Book` が約18秒おき、`allMids` が約12秒おき(2026-12-22 実測)。REST の板は 2 weight で遅れ約0.3秒
+- 鮮度の確認は、こちらの取得時刻(`meta.fetched_at`)ではなく**データ自体の時刻**と公式との突き合わせで行う(`verify:live` と `soak`)。取得時刻だけ見て、板が18秒古いことを見逃した前例がある
+- **ロールバックは revert ではなく `GATEWAY_ENABLED="false"`。** Durable Object のクラスと `migrations` は消さない(Cloudflare はクラス作成前の版に戻せない)
 - デザインの2案(Dash / Terminal)は維持する
 - サービス名 Ticksmith は、実在サービスの名前・料金表・ドメインを名乗らないために付けた仮名。変えるなら3つの HTML のブランド表記
