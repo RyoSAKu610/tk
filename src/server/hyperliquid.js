@@ -306,8 +306,11 @@ export function createHyperliquidClient({
         error.attempts = attempts;
         const backoff = config.retryBaseMs * 2 ** (attempts - 1);
         const pause = Math.max(Math.round(backoff / 2 + random() * backoff), cooldownUntil - now());
-        // Only retry when a useful amount of time is left before the caller's deadline.
-        const retryable = error.retryable && attempts <= config.maxRetries && now() + pause + 1_000 < deadline;
+        // Only retry when a useful amount of time is left before the caller's deadline. After a 429
+        // the shared cooldown already paces the calls, so that deadline is the only limit: many
+        // requests may be waiting for this one answer, and giving up early fails all of them.
+        const mayRetry = attempts <= config.maxRetries || (error.code === 'upstream_rate_limited' && config.maxRetries > 0);
+        const retryable = error.retryable && mayRetry && now() + pause + 1_000 < deadline;
         logger[retryable ? 'warn' : 'error']('upstream.fail', {
           type, attempts, code: error.code, upstream_status: error.upstreamStatus, detail: error.message, will_retry: retryable,
         });

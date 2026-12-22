@@ -455,6 +455,33 @@ test('after HTTP 429 all calls pause: they wait it out when time allows and are 
   assert.equal((await get('/v1/markets/mids')).status, 200, 'recovers after the cooldown');
 });
 
+test('a rate-limited call is retried until the deadline, not just HL_MAX_RETRIES times', async () => {
+  // Seen under load: heavy calls got three 429s in 5 s while light ones went through; 13 waiting requests failed with 7 s left.
+  const run = async (refusals, env = {}) => {
+    const clock = { t: 1_800_000_000_000 };
+    const start = clock.t;
+    let heavy = 0;
+    const client = createHyperliquidClient({
+      config: loadConfig({ HL_RETRY_BASE_MS: '10', ...env }), logger: silentLogger, now: () => clock.t,
+      sleep: async (ms) => { clock.t += ms; await client.info({ type: 'allMids' }); },   // a light call succeeds after each pause
+      fetchImpl: async (_url, init) => {
+        if (JSON.parse(init.body).type === 'allMids') return json({ BTC: '1' });
+        heavy += 1;
+        return heavy <= refusals ? json(null, 429) : json([META, CTXS]);
+      },
+    });
+    const outcome = await client.info({ type: 'metaAndAssetCtxs' }).then(() => 'ok', (error) => error.code);
+    return { outcome, heavy, took: clock.t - start };
+  };
+  const recovered = await run(3);
+  assert.equal(recovered.outcome, 'ok');
+  assert.equal(recovered.heavy, 4);
+  const never = await run(Infinity);
+  assert.equal(never.outcome, 'upstream_rate_limited');
+  assert.ok(never.took <= 12_000 && never.heavy <= 6, JSON.stringify(never));
+  assert.equal((await run(1, { HL_MAX_RETRIES: '0' })).outcome, 'upstream_rate_limited', '0 still means no retries');
+});
+
 test('retries stop before the overall deadline so clients see our error, not their own timeout', async () => {
   const clock = { t: 1_800_000_000_000 };
   const start = clock.t;

@@ -266,7 +266,7 @@
             <tbody>
               <tr><td class="mono">HL_INFO_URL</td><td class="mono">https://api.hyperliquid.xyz/info</td><td>Upstream info endpoint (https only).</td></tr>
               <tr><td class="mono">HL_TIMEOUT_MS</td><td class="mono">8000</td><td>Timeout per upstream attempt.</td></tr>
-              <tr><td class="mono">HL_MAX_RETRIES</td><td class="mono">2</td><td>Retries for network errors, timeouts, 429 and 5xx.</td></tr>
+              <tr><td class="mono">HL_MAX_RETRIES</td><td class="mono">2</td><td>Retries for network errors, timeouts and 5xx. After a 429 the server waits out the cooldown and retries for as long as HL_DEADLINE_MS allows (0 disables all retries).</td></tr>
               <tr><td class="mono">HL_DEADLINE_MS</td><td class="mono">12000</td><td>Total time a request may spend on Hyperliquid including retries. Keep it below the pages’ 15 s timeout.</td></tr>
               <tr><td class="mono">HL_RETRY_BASE_MS</td><td class="mono">250</td><td>Base for exponential backoff with jitter.</td></tr>
               <tr><td class="mono">HL_WEIGHT_BUDGET_PER_MIN</td><td class="mono">900</td><td>Upstream weight budget (Hyperliquid allows 1200/min/IP).</td></tr>

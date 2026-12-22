@@ -166,13 +166,19 @@ if (direct && btc) {
     record('cross-check: BTC mid vs Hyperliquid book', false, `comparison failed: ${error.cause?.message ?? error.message}`);
   }
   try {
-    const reference = await hyperliquid({ type: 'recentTrades', coin: 'BTC' });
-    await new Promise((resolve) => setTimeout(resolve, 4_000)); // past the 3 s REST cache and the stream delay
-    const served = (await get('/v1/markets/BTC/trades')).body;
-    const have = new Set(served.data.map((t) => t.tid));
-    const expected = reference.filter((t) => t.time > served.data.at(-1).time);
-    const missing = expected.filter((t) => !have.has(t.tid)).length;
-    record('cross-check: BTC trades complete', missing === 0, `${expected.length - missing}/${expected.length} of Hyperliquid's latest trades present (${served.meta.delivery ?? 'rest'})`);
+    // Hyperliquid's REST list holds only 10 trades; in a busy moment two lists share none, which proves nothing.
+    let compared = 0;
+    for (let i = 0; i < 4 && compared === 0; i += 1) {
+      const reference = await hyperliquid({ type: 'recentTrades', coin: 'BTC' });
+      await new Promise((resolve) => setTimeout(resolve, 3_300)); // past the 3 s REST cache and the stream delay
+      const served = (await get('/v1/markets/BTC/trades')).body;
+      const have = new Set(served.data.map((t) => t.tid));
+      const expected = reference.filter((t) => t.time > served.data.at(-1).time);
+      compared = expected.length;
+      const missing = expected.filter((t) => !have.has(t.tid)).length;
+      if (compared) record('cross-check: BTC trades complete', missing === 0, `${compared - missing}/${compared} of Hyperliquid's latest trades present (${served.meta.delivery ?? 'rest'})`);
+    }
+    if (!compared) console.log('SKIP  cross-check: BTC trades complete: trading too busy to compare 10-trade lists');
   } catch (error) {
     record('cross-check: BTC trades complete', false, `comparison failed: ${error.cause?.message ?? error.message}`);
   }
