@@ -416,8 +416,8 @@ function routes({ hl, now, feed, runtime, startedAt }) {
         if (live) return { data: live.rows.map(tradeRow), sources: [wsSource(live.asOf, 'ws:trades')] };
         // One REST snapshot requested after the subscription is acknowledged seeds the feed;
         // from the next request on the list comes from the WebSocket.
-        const ackAt = feed ? await feed.waitForAck({ type: 'trades', coin: market.coin }) : null;
-        const r = await hl.info({ type: 'recentTrades', coin: market.coin }, { ttlMs: 3_000, minRequestedAt: ackAt });
+        const snapshotTime = feed ? await feed.snapshotTime({ type: 'trades', coin: market.coin }) : null;
+        const r = await hl.info({ type: 'recentTrades', coin: market.coin }, { ttlMs: 3_000, minRequestedAt: snapshotTime });
         feed?.seedTrades(market.coin, r.data, r.requestedAt);
         const rows = r.data.map(tradeRow).sort((a, b) => b.time - a.time);
         return { data: rows, sources: [r] };
@@ -449,8 +449,8 @@ function routes({ hl, now, feed, runtime, startedAt }) {
           const rows = live.rows.filter((c) => c.t >= start && c.t <= end).map(candleRow).slice(-limit);
           return { data: rows, sources: [wsSource(live.asOf, 'ws:candle')], extra };
         }
-        const ackAt = streamed ? await feed.waitForAck({ type: 'candle', coin: market.coin, interval }) : null;
-        const r = await hl.info({ type: 'candleSnapshot', req: { coin: market.coin, interval, startTime: start, endTime: end } }, { ttlMs: 10_000, expectedItems: Math.ceil((end - start) / step) + 1, minRequestedAt: ackAt });
+        const snapshotTime = streamed ? await feed.snapshotTime({ type: 'candle', coin: market.coin, interval }) : null;
+        const r = await hl.info({ type: 'candleSnapshot', req: { coin: market.coin, interval, startTime: start, endTime: end } }, { ttlMs: 10_000, expectedItems: Math.ceil((end - start) / step) + 1, minRequestedAt: snapshotTime });
         if (streamed) feed.seedCandles(market.coin, interval, r.data, r.requestedAt);
         const rows = r.data.map(candleRow).sort((a, b) => a.time_open - b.time_open).slice(-limit);
         return { data: rows, sources: [r], extra };

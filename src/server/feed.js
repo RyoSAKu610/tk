@@ -14,6 +14,12 @@
  * Everything received on a connection is discarded when it drops, because
  * trades or candle updates may have been missed in between. In all other cases
  * trades()/candles() return null and the caller uses REST.
+ *
+ * Candle updates are batched upstream, so the last trades before a candle closes
+ * are sometimes never pushed (seen in a 10-minute soak test: one 1m candle ended
+ * 0.0018 BTC short). After each close one REST snapshot therefore confirms the
+ * candle. A close is noticed by the next candle's first update or, in a quiet
+ * market, by the clock.
  */
 
 const DEFAULTS = Object.freeze({
@@ -35,6 +41,8 @@ const DEFAULTS = Object.freeze({
   tradesKeep: 100,
   /** Per coin and interval. Bounds memory (a Durable Object has 128 MB); longer windows use REST. */
   candlesKeep: 600,
+  /** How long after a close the candle is final in Hyperliquid's REST answer. */
+  candleSettleMs: 2_000,
 });
 
 // Hyperliquid drops the whole socket on an invalid subscription. Up to PIPELINE
@@ -213,6 +221,7 @@ export function createMarketFeed({
       if (subs.size >= opts.maxSubscriptions && !evictLeastRecentlyRead()) return null;
       entry = {
         key, sub, ackAt: null, lastDataAt: null, lastReadAt: now(), value: null, complete: false, seededFrom: null,
+        newest: null, rolledAt: null, seededAt: null,
         suspect: false, quarantine: null, strikes: 0, waiters: [],
       };
       subs.set(key, entry);
@@ -277,6 +286,9 @@ export function createMarketFeed({
       entry.value = null;
       entry.complete = false;
       entry.seededFrom = null;
+      entry.newest = null;
+      entry.rolledAt = null;
+      entry.seededAt = null;
       wake(entry, null);
     }
     if (old) {
@@ -418,12 +430,17 @@ export function createMarketFeed({
     entry.value = [...byTid.values()].sort((a, b) => b.time - a.time || b.tid - a.tid).slice(0, opts.tradesKeep);
   }
 
-  function mergeCandles(entry, rows, fromWs) {
+  function mergeCandles(entry, rows, fromWs, requestedAt = null) {
     const byT = entry.value ?? new Map();
     for (const c of rows) {
-      // A WebSocket update is the newest state of that candle; a REST snapshot
-      // (possibly computed a moment earlier) never overwrites one.
-      if (fromWs || !byT.get(c.t)?.ws) byT.set(c.t, { c, ws: fromWs });
+      if (fromWs) {
+        // A new candle closes the previous one; a late update reopens the question for a closed one.
+        if (entry.newest !== null && c.t !== entry.newest) entry.rolledAt = now();
+        entry.newest = Math.max(entry.newest ?? c.t, c.t);
+      }
+      // The stream is newest for the forming candle; REST is final for closed ones.
+      const forming = entry.newest !== null && c.t >= entry.newest && requestedAt <= c.T + opts.candleSettleMs;
+      if (fromWs || !forming || !byT.has(c.t)) byT.set(c.t, c);
     }
     if (byT.size > opts.candlesKeep) {
       const surplus = [...byT.keys()].sort((a, b) => a - b).slice(0, byT.size - opts.candlesKeep);
@@ -435,7 +452,18 @@ export function createMarketFeed({
   /* ----------------------------------------------------------------- reads */
 
   const live = (entry) => Boolean(entry) && entry.ackAt !== null && healthy();
-  const canSeed = (entry, requestedAt) => live(entry) && requestedAt >= entry.ackAt;
+  /** When the last closed candle became final but is not confirmed by a REST snapshot yet; else 0. */
+  function unconfirmedSince(entry) {
+    if (entry.sub.type !== 'candle' || !entry.value?.size) return 0;
+    const byUpdate = entry.rolledAt === null ? 0 : entry.rolledAt + opts.candleSettleMs;
+    const lastClose = Math.max(...[...entry.value.values()].map((c) => c.T)) + 1 + opts.candleSettleMs;
+    const byClock = lastClose <= now() && (entry.seededAt ?? 0) < lastClose ? lastClose : 0;
+    return Math.max(byUpdate, byClock);
+  }
+  /** Earliest request time of a REST snapshot that can (re)complete this entry. */
+  const snapshotFrom = (entry) => Math.max(entry.ackAt, unconfirmedSince(entry));
+  const canSeed = (entry, requestedAt) => live(entry) && requestedAt >= snapshotFrom(entry);
+  const unconfirmed = (entry) => { const since = unconfirmedSince(entry); return since > 0 && now() >= since; };
   /** Time the data is known to be current: the last sign of life on its connection. */
   const asOf = (entry) => Math.max(entry.lastDataAt ?? 0, lastActivityAt ?? 0);
 
@@ -456,29 +484,31 @@ export function createMarketFeed({
     /** Candles (oldest first), or null. `oldest` is how far back the history is known to be complete. */
     candles(coin, interval) {
       const entry = ensure({ type: 'candle', coin, interval });
-      if (!live(entry) || !entry.complete || !entry.value?.size) return null;
-      const rows = [...entry.value.values()].map((x) => x.c).sort((a, b) => a.t - b.t);
+      if (!live(entry) || !entry.complete || unconfirmed(entry) || !entry.value?.size) return null;
+      const rows = [...entry.value.values()].sort((a, b) => a.t - b.t);
       return { rows, oldest: Math.max(entry.seededFrom, rows[0].t), asOf: asOf(entry) };
     },
     seedCandles(coin, interval, rows, requestedAt) {
       const entry = subs.get(`candle:${coin}:${interval}`);
       if (!rows.length || !canSeed(entry, requestedAt)) return;
-      mergeCandles(entry, rows, false);
+      mergeCandles(entry, rows, false, requestedAt);
       const from = Math.min(...rows.map((c) => c.t));
       entry.seededFrom = entry.complete ? Math.min(entry.seededFrom, from) : from;
       entry.complete = true;
+      entry.rolledAt = null;
+      entry.seededAt = requestedAt;
     },
     /** Longest candle window the feed can hold. */
     maxCandles: opts.candlesKeep,
     /**
      * Wait (briefly) until the subscription is acknowledged, so one REST snapshot
-     * requested afterwards can seed it. Resolves to the ack time, or null when the
-     * feed is down, the subscription is quarantined, or the timeout passed.
+     * can fill it. Resolves to the earliest time that snapshot may be requested, or
+     * null when the feed is down, the subscription is quarantined, or time ran out.
      */
-    waitForAck(sub, timeoutMs = 1_500) {
+    snapshotTime(sub, timeoutMs = 1_500) {
       const entry = ensure(sub);
       if (!entry || quarantined(entry)) return Promise.resolve(null);
-      if (live(entry)) return Promise.resolve(entry.ackAt);
+      if (live(entry)) return Promise.resolve(Math.min(now(), snapshotFrom(entry)));
       if (state !== 'open' && state !== 'connecting') return Promise.resolve(null);
       return new Promise((resolve) => {
         const timer = setTimer(() => finish(null), timeoutMs);

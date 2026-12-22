@@ -132,7 +132,11 @@ for (let round = 0; Date.now() - started < minutes * MINUTE; round += 1) {
   const coin = COINS[round % COINS.length];
   const jobs = [checkBook(coin)];
   if (round % 3 === 0) jobs.push(checkTrades(COINS[Math.floor(round / 3) % COINS.length]));
-  if (round % 3 === 1) jobs.push(round % 2 ? checkCandles('BTC', '1m', MINUTE) : checkCandles('ETH', '15m', 15 * MINUTE));
+  if (round % 3 === 1) {
+    // Mostly 1m: every close is a chance to serve a candle that never became final.
+    const turn = Math.floor(round / 3) % 5;
+    jobs.push(turn < 4 ? checkCandles(['BTC', 'ETH', 'SOL', 'HYPE'][turn], '1m', MINUTE) : checkCandles('ETH', '15m', 15 * MINUTE));
+  }
   if (round % 3 === 2) jobs.push(checkPrices());
   await Promise.all(jobs);
   if (round % 12 === 0) {

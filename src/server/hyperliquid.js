@@ -253,14 +253,17 @@ export function createHyperliquidClient({
     }
   }
 
-  /** Wait out a short 429 cooldown; refuse when it is longer than a request may wait. */
+  /** Wait out a 429 cooldown (a late answer beats an error); refuse when no time would be left to ask. */
   async function passCooldown(deadline) {
-    const pause = cooldownUntil - now();
-    if (pause <= 0) return;
-    if (pause > config.weightMaxWaitMs || now() + pause >= deadline) {
+    while (cooldownUntil > now()) { // another call's 429 may extend it while this one waits
+      // Spread the waiters so they do not all hit Hyperliquid in the same instant.
+      const pause = cooldownUntil - now() + Math.round(random() * 500);
+      if (now() + pause + 1_500 <= deadline) {
+        await sleep(pause);
+        continue;
+      }
       throw new UpstreamError('upstream_rate_limited', `Hyperliquid is rate limiting this server; retry in ${Math.ceil(pause / 1000)} s`, { status: 503, upstreamStatus: 429, retryAfterMs: pause });
     }
-    await sleep(pause);
   }
 
   /**

@@ -428,17 +428,29 @@ test('an empty (null) body from Hyperliquid is retried and then reported, never 
   assert.equal(calls.filter((c) => c.type === 'metaAndAssetCtxs').length, 2);
 });
 
-test('after HTTP 429 all calls pause instead of hammering Hyperliquid', async () => {
+test('after HTTP 429 all calls pause: they wait it out when time allows and are refused when it does not', async () => {
   const clock = { t: 1_800_000_000_000 };
-  const { get, calls } = makeApi({ exchangeStatus: () => json({ error: 'slow down' }, 429), allMids: () => ({ BTC: '1' }) }, { HL_MAX_RETRIES: '2', HL_WEIGHT_MAX_WAIT_MS: '0' }, clock);
+  const midsAt = [];
+  const { get, calls } = makeApi({ exchangeStatus: () => json({ error: 'slow down' }, 429), allMids: () => { midsAt.push(clock.t); return { BTC: '1' }; } }, { HL_MAX_RETRIES: '2' }, clock);
   const first = await get('/v1/status');
   assert.equal(first.status, 503);
   assert.equal(first.body.code, 'upstream_rate_limited');
   assert.ok(Number(first.response.headers.get('retry-after')) >= 1);
+  const asked = clock.t;
+  const pause = Number(first.response.headers.get('retry-after')) * 1000;
+  assert.equal((await get('/v1/markets/mids')).status, 200, 'a short cooldown is waited out');
+  assert.ok(midsAt[0] >= asked + pause - 1000 && midsAt[0] > asked + 1000, `asked Hyperliquid ${midsAt[0] - asked} ms after the 429`);
+
+  // Keep failing until the cooldown is longer than a request may take.
+  let refused;
+  for (let i = 0; i < 6; i += 1) { clock.t += 1_100; refused = await get('/v1/status'); }
   const sent = calls.length;
   const other = await get('/v1/markets/mids');
-  assert.equal(other.status, 503, 'another endpoint is refused locally during the cooldown');
+  assert.equal(other.status, 503, 'refused locally when the cooldown outlasts the deadline');
+  assert.equal(other.body.code, 'upstream_rate_limited');
+  assert.ok(Number(other.response.headers.get('retry-after')) >= 1);
   assert.equal(calls.length, sent);
+  assert.equal(refused.status, 503);
   clock.t += 31_000;
   assert.equal((await get('/v1/markets/mids')).status, 200, 'recovers after the cooldown');
 });

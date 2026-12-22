@@ -207,7 +207,7 @@ test('at capacity the least recently read subscription makes room; recently read
   await flush();
   h.last().ack(T('OLD'));
   h.last().ack(T('BTC'));
-  assert.equal(await h.feed.waitForAck(T('ETH')), null, 'both were just read');
+  assert.equal(await h.feed.snapshotTime(T('ETH')), null, 'both were just read');
   await h.advance(29_000); h.last().emit({ channel: 'pong' });
   await h.advance(29_000); h.last().emit({ channel: 'pong' });
   await h.advance(5_000);
@@ -215,6 +215,50 @@ test('at capacity the least recently read subscription makes room; recently read
   h.feed.trades('ETH');
   assert.deepEqual(h.last().sent.filter((m) => m.method === 'unsubscribe').map((m) => m.subscription.coin), ['OLD']);
   assert.equal(h.last().subscribes().at(-1).coin, 'ETH');
+});
+
+test('a closed candle is confirmed by REST: the stream can miss its last trades', async () => {
+  const h = harness();
+  const open = h.clock.t - (h.clock.t % 60_000);
+  const candle = (t, c, v) => ({ t, T: t + 59_999, s: 'BTC', i: '1m', o: '1', h: '9', l: '1', c, v, n: 1 });
+  const sub = { type: 'candle', coin: 'BTC', interval: '1m' };
+  h.feed.candles('BTC', '1m');
+  await flush();
+  const s = h.last();
+  s.ack(sub);
+  h.feed.seedCandles('BTC', '1m', [candle(open - 60_000, '1', '1')], h.clock.t);
+  s.emit({ channel: 'candle', data: candle(open, '45488', '15.1276') });
+  h.clock.t = open + 60_200;
+  s.emit({ channel: 'candle', data: candle(open + 60_000, '2', '1') });       // rollover; the previous candle's last trade was never pushed
+  assert.ok(h.feed.candles('BTC', '1m'), 'still served while Hyperliquid settles the closed candle');
+  const early = h.clock.t;
+  h.clock.t += 2_500;
+  assert.equal(h.feed.candles('BTC', '1m'), null, 'needs a confirming snapshot');
+  assert.ok(await h.feed.snapshotTime(sub) > early, 'a cached answer from before the settle time will not do');
+  h.feed.seedCandles('BTC', '1m', [candle(open, '45488', '15.1276')], early);
+  assert.equal(h.feed.candles('BTC', '1m'), null);
+  s.emit({ channel: 'candle', data: candle(open + 60_000, '4', '3') });
+  h.feed.seedCandles('BTC', '1m', [candle(open, '45498', '15.12941'), candle(open + 60_000, '3', '2')], h.clock.t);
+  const { rows } = h.feed.candles('BTC', '1m');
+  assert.deepEqual(rows.map((c) => c.c), ['1', '45498', '4'], 'closed candle from REST, forming candle from the stream');
+});
+
+test('in a quiet market the close is noticed by the clock, without a further update', async () => {
+  const h = harness();
+  const open = h.clock.t - (h.clock.t % 60_000);
+  const candle = (t, c) => ({ t, T: t + 59_999, s: 'BTC', i: '1m', o: '1', h: '9', l: '1', c, v: '1', n: 1 });
+  h.feed.candles('BTC', '1m');
+  await flush();
+  const s = h.last();
+  s.ack({ type: 'candle', coin: 'BTC', interval: '1m' });
+  h.feed.seedCandles('BTC', '1m', [candle(open, '1')], h.clock.t);
+  s.emit({ channel: 'candle', data: candle(open, '2') });
+  assert.ok(h.feed.candles('BTC', '1m'));
+  h.clock.t = open + 62_500;
+  s.emit({ channel: 'pong' });
+  assert.equal(h.feed.candles('BTC', '1m'), null, 'closed 2.5 s ago and unconfirmed');
+  h.feed.seedCandles('BTC', '1m', [candle(open, '3')], h.clock.t);
+  assert.deepEqual(h.feed.candles('BTC', '1m').rows.map((c) => c.c), ['3'], 'confirmed once; no snapshot per request');
 });
 
 test('candle history is bounded and the reported coverage follows it', async () => {
@@ -231,20 +275,22 @@ test('candle history is bounded and the reported coverage follows it', async () 
 
 test('candles: REST history seeded after the ack, WebSocket keeps the forming candle current and is never overwritten by REST', async () => {
   const h = harness();
+  const open = h.clock.t - (h.clock.t % 60_000);
   const candle = (t, c, n = 1) => ({ t, T: t + 59_999, s: 'BTC', i: '1m', o: '100', h: '110', l: '90', c, v: '1', n });
   assert.equal(h.feed.candles('BTC', '1m'), null);
   await flush();
   const s = h.last();
   s.ack({ type: 'candle', coin: 'BTC', interval: '1m' });
   h.clock.t += 5;
-  h.feed.seedCandles('BTC', '1m', [candle(60_000, '101'), candle(120_000, '102')], h.clock.t);
-  s.emit({ channel: 'candle', data: candle(120_000, '105', 9) });         // forming candle moves on
+  h.feed.seedCandles('BTC', '1m', [candle(open - 60_000, '101'), candle(open, '102')], h.clock.t);
+  s.emit({ channel: 'candle', data: candle(open, '105', 9) });         // forming candle moves on
   h.clock.t += 5;
-  h.feed.seedCandles('BTC', '1m', [candle(120_000, '102')], h.clock.t);   // a later REST snapshot must not undo it
-  s.emit({ channel: 'candle', data: candle(180_000, '106') });             // a new candle opens
+  h.feed.seedCandles('BTC', '1m', [candle(open, '102')], h.clock.t);   // a later REST snapshot must not undo it
+  h.clock.t = open + 60_100;
+  s.emit({ channel: 'candle', data: candle(open + 60_000, '106') });     // a new candle opens
   const live = h.feed.candles('BTC', '1m');
-  assert.deepEqual(live.rows.map((c) => [c.t, c.c]), [[60_000, '101'], [120_000, '105'], [180_000, '106']]);
-  assert.equal(live.oldest, 60_000);
+  assert.deepEqual(live.rows.map((c) => [c.t, c.c]), [[open - 60_000, '101'], [open, '105'], [open + 60_000, '106']]);
+  assert.equal(live.oldest, open - 60_000);
 });
 
 test('the API serves the latest candles from the feed only when its history covers the window; explicit ranges stay on REST', async () => {
