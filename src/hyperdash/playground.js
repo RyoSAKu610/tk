@@ -128,7 +128,7 @@ export function mountPlayground(root, catalog, { initialPath = null } = {}) {
       if (result.ok) {
         const meta = parsed?.meta ?? {};
         status.className = 'pg-output__status is-ok';
-        status.textContent = `${result.status} · ${result.elapsedMs} ms · ${meta.cached ? 'cache hit' : 'fresh from Hyperliquid'} · fetched ${meta.fetched_at ?? '—'}`;
+        status.textContent = `${result.status} · ${result.elapsedMs} ms · ${meta.delivery === 'websocket' ? 'live from the Hyperliquid WebSocket' : meta.cached ? 'cache hit' : 'fresh from Hyperliquid'} · fetched ${meta.fetched_at ?? '—'}`;
       } else {
         status.className = 'pg-output__status is-error';
         status.textContent = result.status

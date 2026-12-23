@@ -1,0 +1,33 @@
+name: CI
+
+# Unit tests, build verification and a Worker bundle check on every push and PR.
+# Live checks against Hyperliquid run in monitor.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - name: Unit tests and build
+        run: npm test
+      - name: Worker bundle (no deploy)
+        run: npx wrangler deploy --dry-run --outdir dist-worker
+        env:
+          WRANGLER_SEND_METRICS: 'false'

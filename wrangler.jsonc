@@ -11,9 +11,15 @@
     "binding": "ASSETS",
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page",
-    // The data API must answer /v1/* even if a static file ever shadows the path.
-    "run_worker_first": ["/v1/*"]
+    // The data API must answer /v1 and /v1/* even if a static file ever shadows the path.
+    "run_worker_first": ["/v1", "/v1/*"]
   },
+  // One API gateway for all isolates: a single cache, Hyperliquid weight budget,
+  // client rate limiter and WebSocket feed (src/worker/index.js -> ApiGateway).
+  "durable_objects": {
+    "bindings": [{ "name": "API_GATEWAY", "class_name": "ApiGateway" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ApiGateway"] }],
   "observability": {
     "enabled": true
   },
@@ -26,6 +32,16 @@
     "HL_WEIGHT_BUDGET_PER_MIN": "900",
     "CLIENT_RATE_PER_SEC": "5",
     "CLIENT_BURST": "20",
+    "HL_WS_URL": "wss://api.hyperliquid.xyz/ws",
+    "HL_WS_ENABLED": "true",
+    "HL_WS_MAX_SUBSCRIPTIONS": "200",
+    // Emergency switch: "false" answers inside each isolate over REST, without the
+    // Durable Object. Do not remove the class or the migration to roll back:
+    // Cloudflare cannot return to a version from before a class was created.
+    "GATEWAY_ENABLED": "true",
+    // Where the gateway object is created (applies on first creation only).
+    // Hyperliquid's API is served from Tokyo, so keep the gateway in Asia-Pacific.
+    "GATEWAY_LOCATION_HINT": "apac",
     "LOG_LEVEL": "info"
   }
 }

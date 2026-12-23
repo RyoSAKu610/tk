@@ -1,9 +1,11 @@
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApi } from '../src/server/api.js';
+import { openStandardSocket } from '../src/server/feed.js';
+import { headersFor } from '../src/server/security-headers.js';
 
 const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const port = Number.parseInt(process.env.PORT ?? '4173', 10);
@@ -12,6 +14,8 @@ const startPage = process.env.START_PAGE ?? 'index.html';
 if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw new Error('PORT must be between 1 and 65535');
 if (!['127.0.0.1', '0.0.0.0'].includes(host)) throw new Error('HOST must be 127.0.0.1 or 0.0.0.0');
 if (!['index.html', 'researchphantom.html', 'cast-lab.html', 'character-story.html', 'data-motion.html'].includes(startPage)) throw new Error('START_PAGE must be a public HTML entrypoint');
+if (!['', '0', '1'].includes(process.env.TRUST_PROXY ?? '')) throw new Error('TRUST_PROXY must be 0 or 1');
+const trustProxy = process.env.TRUST_PROXY === '1';
 
 const mimeTypes = new Map([
   ['.css', 'text/css; charset=utf-8'], ['.html', 'text/html; charset=utf-8'],
@@ -53,7 +57,7 @@ function parseRange(header, size) {
 }
 
 // Same data API as the Cloudflare Worker, configured from process.env.
-const api = createApi({ env: process.env });
+const api = createApi({ env: process.env, openSocket: (url) => openStandardSocket(url), runtime: 'node' });
 
 async function handleApi(request, response) {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
@@ -61,7 +65,11 @@ async function handleApi(request, response) {
   for (const [name, value] of Object.entries(request.headers)) {
     if (typeof value === 'string') headers.set(name, value);
   }
-  if (!headers.has('x-forwarded-for')) headers.set('x-forwarded-for', request.socket.remoteAddress ?? 'local');
+  // The API rate-limits per client IP. Only trust a forwarded address when a
+  // reverse proxy we control sits in front (TRUST_PROXY=1); otherwise a client
+  // could pick its own identity and bypass the limit.
+  headers.delete('cf-connecting-ip');
+  if (!trustProxy || !headers.has('x-forwarded-for')) headers.set('x-forwarded-for', request.socket.remoteAddress ?? 'local');
   const result = await api.handle(new Request(url, { method: request.method, headers }));
   if (!result) return false;
   response.writeHead(result.status, Object.fromEntries(result.headers));
@@ -99,7 +107,7 @@ const server = createServer(async (request, response) => {
     const headers = {
       'content-type': type,
       'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
+      ...headersFor(new URL(request.url ?? '/', 'http://localhost').pathname),
       'accept-ranges': 'bytes',
     };
     const range = parseRange(request.headers.range, info.size);
@@ -120,10 +128,26 @@ const server = createServer(async (request, response) => {
     if (request.method === 'HEAD') response.end();
     else createReadStream(path).pipe(response);
   } catch {
-    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('Not found');
+    // Same 404 page as Cloudflare's not_found_handling: "404-page".
+    try {
+      const page = await readFile(join(root, '404.html'));
+      response.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...headersFor('/404.html') }).end(page);
+    } catch {
+      response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('Not found');
+    }
   }
 });
 
 server.listen(port, host, () => {
   console.log(`Static site + data API (upstream ${api.config.infoUrl}): http://${host}:${port}`);
 });
+
+// systemd and Docker stop with SIGTERM: finish in-flight requests, then exit.
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.once(signal, () => {
+    console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'serve.shutdown', signal }));
+    api.close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 10_000).unref();
+  });
+}

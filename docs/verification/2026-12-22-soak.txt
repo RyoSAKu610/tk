@@ -1,0 +1,252 @@
+# Soak tests, 2026-12-22 (tools/soak.mjs, real Hyperliquid data). Times are UTC.
+
+## 1. First run, commit 0831963: found the candle defect (Workers runtime, wrangler dev)
+Soak http://127.0.0.1:8787 for 10 min from 2026-12-22T08:41:16.047Z
+08:41:18 requests=3 failed=0 ws=0 rest=3 trades 0/0 candles 0/0 weight=44 feed=open reconnects=0
+08:42:18 requests=28 failed=0 ws=4 rest=24 trades 34/34 candles 116/116 weight=208 feed=open reconnects=0
+08:43:18 requests=53 failed=0 ws=12 rest=41 trades 74/74 candles 232/232 weight=106 feed=open reconnects=0
+08:44:18 requests=78 failed=0 ws=20 rest=58 trades 114/114 candles 348/348 weight=106 feed=open reconnects=0
+08:45:18 requests=103 failed=0 ws=28 rest=75 trades 154/154 candles 464/464 weight=108 feed=open reconnects=0
+08:46:18 requests=128 failed=0 ws=36 rest=92 trades 194/194 candles 580/580 weight=126 feed=open reconnects=0
+08:47:18 requests=153 failed=0 ws=44 rest=109 trades 234/234 candles 696/696 weight=128 feed=open reconnects=0
+08:48:18 requests=178 failed=0 ws=52 rest=126 trades 274/274 candles 812/812 weight=106 feed=open reconnects=0
+08:49:18 requests=203 failed=0 ws=60 rest=143 trades 314/314 candles 928/928 weight=106 feed=open reconnects=0
+PROBLEM wrong-candle: BTC 1m 2026-12-22T08:48:00.000Z site close 45488 vol 15.1276 vs 45498.0 15.12941 (websocket)
+PROBLEM wrong-candle: BTC 1m 2026-12-22T08:48:00.000Z site close 45488 vol 15.1276 vs 45498.0 15.12941 (websocket)
+08:50:18 requests=228 failed=0 ws=68 rest=160 trades 354/354 candles 1042/1044 weight=106 feed=open reconnects=0
+PROBLEM wrong-candle: BTC 1m 2026-12-22T08:48:00.000Z site close 45488 vol 15.1276 vs 45498.0 15.12941 (websocket)
+PROBLEM wrong-candle: BTC 1m 2026-12-22T08:48:00.000Z site close 45488 vol 15.1276 vs 45498.0 15.12941 (websocket)
+{
+  "url": "http://127.0.0.1:8787",
+  "from": "2026-12-22T08:41:16.047Z",
+  "to": "2026-12-22T08:51:16.087Z",
+  "runtime": "cloudflare-durable-object",
+  "requests": 250,
+  "failed": 0,
+  "served_by_websocket": 75,
+  "served_by_rest": 175,
+  "latency_ms": {
+    "p50": 174,
+    "p95": 387
+  },
+  "book_age_ms": {
+    "p50": 559,
+    "max": 1112
+  },
+  "btc_price_diff_pct_max": 0.0242,
+  "trades": {
+    "compared": 374,
+    "missing": 0
+  },
+  "closed_candles": {
+    "compared": 1160,
+    "wrong": 4,
+    "forming_behind": 0
+  },
+  "upstream": {
+    "weight_per_min_max": 208,
+    "failures": 0,
+    "retries": 0
+  },
+  "feed_reconnects": 0,
+  "comparison_calls_unavailable": 1,
+  "problems": 4
+}
+
+## 2. First run, commit 0831963: Node, WebSocket cut every ~40 s
+Soak http://127.0.0.1:4201 for 10 min from 2026-12-22T08:41:16.033Z
+08:41:19 requests=3 failed=0 ws=0 rest=3 trades 0/0 candles 0/0 weight=44 feed=open reconnects=0
+08:42:18 requests=28 failed=0 ws=1 rest=27 trades 15/15 candles 116/116 weight=268 feed=open reconnects=1
+08:43:18 requests=53 failed=0 ws=2 rest=51 trades 40/40 candles 232/232 weight=266 feed=open reconnects=2
+08:44:18 requests=78 failed=0 ws=4 rest=74 trades 56/56 candles 348/348 weight=228 feed=backoff reconnects=4
+08:45:18 requests=103 failed=0 ws=4 rest=99 trades 69/69 candles 464/464 weight=266 feed=backoff reconnects=5
+08:46:18 requests=128 failed=0 ws=5 rest=123 trades 90/90 candles 580/580 weight=286 feed=backoff reconnects=6
+08:47:18 requests=153 failed=0 ws=5 rest=148 trades 107/107 candles 696/696 weight=268 feed=open reconnects=6
+08:48:18 requests=178 failed=0 ws=5 rest=173 trades 134/134 candles 812/812 weight=286 feed=open reconnects=7
+08:49:18 requests=203 failed=0 ws=5 rest=198 trades 163/163 candles 928/928 weight=286 feed=open reconnects=8
+PROBLEM wrong-candle: BTC 1m 2026-12-22T08:48:00.000Z site close 45488 vol 15.1276 vs 45498.0 15.12941 (websocket)
+PROBLEM request: /v1/markets/SOL/book HTTP 503 upstream_rate_limited: Hyperliquid responded HTTP 429: null
+PROBLEM request: /v1/markets/BTC/book HTTP 503 upstream_rate_limited: Hyperliquid is rate limiting this server; retry in 4 s
+08:50:18 requests=228 failed=2 ws=6 rest=220 trades 181/181 candles 1043/1044 weight=248 feed=open reconnects=9
+{
+  "url": "http://127.0.0.1:4201",
+  "from": "2026-12-22T08:41:16.033Z",
+  "to": "2026-12-22T08:51:16.083Z",
+  "runtime": "node-with-forced-drops",
+  "requests": 250,
+  "failed": 2,
+  "served_by_websocket": 7,
+  "served_by_rest": 241,
+  "latency_ms": {
+    "p50": 440,
+    "p95": 846
+  },
+  "book_age_ms": {
+    "p50": 587,
+    "max": 973
+  },
+  "btc_price_diff_pct_max": 0.011,
+  "trades": {
+    "compared": 200,
+    "missing": 0
+  },
+  "closed_candles": {
+    "compared": 1160,
+    "wrong": 1,
+    "forming_behind": 0
+  },
+  "upstream": {
+    "weight_per_min_max": 286,
+    "failures": 1,
+    "retries": 6
+  },
+  "feed_reconnects": 9,
+  "comparison_calls_unavailable": 2,
+  "problems": 3
+}
+
+## 3. After the candle fix, commit b3ede42: Workers runtime, 10 min
+Soak http://127.0.0.1:8787 for 10 min from 2026-12-22T08:54:55.425Z
+08:54:58 requests=3 failed=0 ws=0 rest=3 trades 3/3 candles 0/0 weight=44 feed=open reconnects=0
+08:55:57 requests=28 failed=0 ws=2 rest=26 trades 31/31 candles 115/115 weight=248 feed=open reconnects=0
+08:56:57 requests=53 failed=0 ws=6 rest=47 trades 71/71 candles 231/231 weight=186 feed=open reconnects=0
+08:57:57 requests=78 failed=0 ws=11 rest=67 trades 111/111 candles 346/346 weight=168 feed=open reconnects=0
+08:58:57 requests=103 failed=0 ws=16 rest=87 trades 151/151 candles 432/432 weight=166 feed=open reconnects=0
+08:59:57 requests=128 failed=0 ws=21 rest=107 trades 191/191 candles 547/547 weight=186 feed=open reconnects=0
+09:00:57 requests=153 failed=0 ws=25 rest=128 trades 231/231 candles 633/633 weight=188 feed=open reconnects=0
+09:01:57 requests=178 failed=0 ws=29 rest=149 trades 261/261 candles 749/749 weight=186 feed=open reconnects=0
+09:02:57 requests=203 failed=0 ws=34 rest=169 trades 301/301 candles 864/864 weight=168 feed=open reconnects=0
+09:03:57 requests=228 failed=0 ws=39 rest=189 trades 341/341 candles 979/979 weight=166 feed=open reconnects=0
+{
+  "url": "http://127.0.0.1:8787",
+  "from": "2026-12-22T08:54:55.425Z",
+  "to": "2026-12-22T09:04:55.454Z",
+  "runtime": "cloudflare-durable-object",
+  "requests": 250,
+  "failed": 0,
+  "served_by_websocket": 43,
+  "served_by_rest": 207,
+  "latency_ms": {
+    "p50": 189,
+    "p95": 421
+  },
+  "book_age_ms": {
+    "p50": 558,
+    "max": 1064
+  },
+  "btc_price_diff_pct_max": 0.0154,
+  "trades": {
+    "compared": 371,
+    "missing": 0
+  },
+  "closed_candles": {
+    "compared": 1094,
+    "wrong": 0,
+    "forming_behind": 0
+  },
+  "upstream": {
+    "weight_per_min_max": 248,
+    "failures": 0,
+    "retries": 0
+  },
+  "feed_reconnects": 0,
+  "comparison_calls_unavailable": 3,
+  "problems": 0
+}
+
+## 4. After the candle fix, commit b3ede42: Node, WebSocket cut every ~40 s, 10 min
+Soak http://127.0.0.1:4201 for 10 min from 2026-12-22T08:54:55.409Z
+08:54:58 requests=3 failed=0 ws=0 rest=3 trades 3/3 candles 0/0 weight=44 feed=open reconnects=0
+08:56:00 requests=28 failed=0 ws=0 rest=28 trades 18/18 candles 115/115 weight=270 feed=open reconnects=1
+08:57:00 requests=53 failed=0 ws=0 rest=53 trades 40/40 candles 231/231 weight=266 feed=open reconnects=2
+08:58:00 requests=78 failed=0 ws=0 rest=78 trades 55/55 candles 347/347 weight=266 feed=backoff reconnects=4
+08:59:00 requests=103 failed=0 ws=0 rest=103 trades 78/78 candles 463/463 weight=266 feed=backoff reconnects=5
+09:00:00 requests=128 failed=0 ws=0 rest=128 trades 107/107 candles 579/579 weight=286 feed=backoff reconnects=6
+09:01:00 requests=153 failed=0 ws=0 rest=153 trades 122/122 candles 666/666 weight=306 feed=backoff reconnects=7
+09:02:00 requests=178 failed=0 ws=0 rest=178 trades 150/150 candles 782/782 weight=266 feed=backoff reconnects=8
+09:03:00 requests=203 failed=0 ws=0 rest=203 trades 184/184 candles 898/898 weight=266 feed=backoff reconnects=9
+09:04:00 requests=228 failed=0 ws=0 rest=228 trades 206/206 candles 1014/1014 weight=266 feed=backoff reconnects=10
+{
+  "url": "http://127.0.0.1:4201",
+  "from": "2026-12-22T08:54:55.409Z",
+  "to": "2026-12-22T09:04:58.085Z",
+  "runtime": "node-with-forced-drops",
+  "requests": 250,
+  "failed": 0,
+  "served_by_websocket": 0,
+  "served_by_rest": 250,
+  "latency_ms": {
+    "p50": 440,
+    "p95": 849
+  },
+  "book_age_ms": {
+    "p50": 613,
+    "max": 934
+  },
+  "btc_price_diff_pct_max": 0.0307,
+  "trades": {
+    "compared": 228,
+    "missing": 0
+  },
+  "closed_candles": {
+    "compared": 1130,
+    "wrong": 0,
+    "forming_behind": 0
+  },
+  "upstream": {
+    "weight_per_min_max": 306,
+    "failures": 0,
+    "retries": 4
+  },
+  "feed_reconnects": 10,
+  "comparison_calls_unavailable": 1,
+  "problems": 0
+}
+
+## 5. Final code (429 retries until the deadline): Workers runtime, 3 min
+Soak http://127.0.0.1:8787 for 3 min from 2026-12-22T09:09:55.128Z
+09:09:57 requests=3 failed=0 ws=1 rest=2 trades 10/10 candles 0/0 weight=424 feed=open reconnects=0
+09:10:57 requests=28 failed=0 ws=4 rest=24 trades 36/36 candles 115/115 weight=206 feed=open reconnects=0
+09:11:57 requests=53 failed=0 ws=8 rest=45 trades 76/76 candles 231/231 weight=186 feed=open reconnects=0
+{
+  "url": "http://127.0.0.1:8787",
+  "from": "2026-12-22T09:09:55.128Z",
+  "to": "2026-12-22T09:12:55.141Z",
+  "runtime": "cloudflare-durable-object",
+  "requests": 75,
+  "failed": 0,
+  "served_by_websocket": 12,
+  "served_by_rest": 63,
+  "latency_ms": {
+    "p50": 184,
+    "p95": 501
+  },
+  "book_age_ms": {
+    "p50": 648,
+    "max": 930
+  },
+  "btc_price_diff_pct_max": 0.0154,
+  "trades": {
+    "compared": 106,
+    "missing": 0
+  },
+  "closed_candles": {
+    "compared": 346,
+    "wrong": 0,
+    "forming_behind": 0
+  },
+  "upstream": {
+    "weight_per_min_max": 424,
+    "failures": 0,
+    "retries": 0
+  },
+  "feed_reconnects": 0,
+  "comparison_calls_unavailable": 0,
+  "problems": 0
+}
+
+## 6. One market read every ~3 s while the WebSocket is cut every ~40 s (keyed by reconnect count)
+{"per_connection":{"11":{"trades_ws":15,"trades_rest":1,"candles_ws":15,"candles_rest":1},"12":{"trades_ws":5,"trades_rest":12,"candles_ws":4,"candles_rest":13}},"trades_compared":50,"missing":0,"errors":0}
+
+## 7. 12 browser views, 7 coins, 60 s, final code
+{"viewers":12,"seconds":60,"browser_api_responses":401,"http_429":0,"http_5xx":0,"upstream_weight_last_min":238,"upstream_calls_total":79,"cache_hits_total":394,"upstream_failures":0,"feed":{"state":"open","healthy":true,"subscriptions":15,"live":15,"quarantined":0}}

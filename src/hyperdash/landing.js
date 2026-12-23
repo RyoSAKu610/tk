@@ -7,16 +7,18 @@
 import { $, $$, escapeHtml, price, money, percent, integer, timeUTC, prefersReducedMotion } from './lib.js';
 import { apiGet } from './api-client.js';
 import { drawCandles } from './charts.js';
-import { initChrome, chartTheme, showError, provenance, pxDecimals } from './common.js';
+import { initChrome, chartTheme, showError, poll, provenance, pxDecimals } from './common.js';
 import { mountPlayground } from './playground.js';
 
 const state = {
   coin: 'BTC',
   interval: '1h',
+  /** Main dex by 24 h volume: ticker, coin list and stats. */
   mainMarkets: [],
+  /** Rows of the table below, possibly of another dex. */
+  tableMarkets: [],
   candles: [],
-  candleMeta: null,
-  lastTradeTid: null,
+  seenTrades: new Set(),
   reduced: prefersReducedMotion(),
 };
 
@@ -45,14 +47,22 @@ async function loadStatus() {
 
 function renderTicker(rows) {
   const host = $('[data-ticker]');
-  if (!host) return;
   const list = rows.slice(0, 16);
-  const item = (row) => `<span class="ticker__item">
-      <span class="ticker__coin">${escapeHtml(row.coin)}</span>
-      <span class="ticker__px">${price(row.mark_px, pxDecimals(row.mark_px))}</span>
-      <span class="ticker__chg ${row.change_24h_pct >= 0 ? 'up' : 'down'}">${percent(row.change_24h_pct)}</span>
-    </span>`;
-  host.innerHTML = `<div class="ticker__track${state.reduced ? ' is-static' : ''}">${list.map(item).join('')}${list.map(item).join('')}</div>`;
+  const coins = list.map((row) => row.coin).join();
+  if (host.dataset.coins !== coins) {
+    const item = (row) => `<span class="ticker__item"><span class="ticker__coin">${escapeHtml(row.coin)}</span><span class="ticker__px"></span><span class="ticker__chg"></span></span>`;
+    // The list is doubled so the scroll animation can loop seamlessly.
+    host.innerHTML = `<div class="ticker__track${state.reduced ? ' is-static' : ''}">${[...list, ...list].map(item).join('')}</div>`;
+    host.dataset.coins = coins;
+  }
+  // Update the numbers in place: rebuilding the track would restart the animation.
+  $$('.ticker__item', host).forEach((node, index) => {
+    const row = list[index % list.length];
+    $('.ticker__px', node).textContent = price(row.mark_px, pxDecimals(row.mark_px));
+    const change = $('.ticker__chg', node);
+    change.textContent = percent(row.change_24h_pct);
+    change.className = `ticker__chg ${row.change_24h_pct >= 0 ? 'up' : 'down'}`;
+  });
 }
 
 /* -------------------------------------------------------------- markets */
@@ -64,11 +74,12 @@ async function loadMarkets() {
   try {
     const result = await apiGet('/v1/markets', { query: { dex, sort } });
     errorHost.innerHTML = '';
+    // The selection may have changed while this was loading.
+    if (dex !== $('[data-markets-dex]').value || sort !== $('[data-markets-sort]').value) return;
     const rows = result.data;
-    if (!dex && sort === 'volume') {
-      state.mainMarkets = rows;
-      onMainMarkets(rows);
-    }
+    state.tableMarkets = rows;
+    if (isMainTable()) onMainMarkets(rows);
+    else refreshQuote();
     const body = $('[data-markets-rows]');
     body.innerHTML = rows.slice(0, 30).map((row) => `
       <tr data-clickable data-coin="${escapeHtml(row.coin)}">
@@ -89,7 +100,23 @@ async function loadMarkets() {
   }
 }
 
+const isMainTable = () => !$('[data-markets-dex]').value && $('[data-markets-sort]').value === 'volume';
+
+/** Refresh the table, and the main dex too when the table shows something else. */
+async function refreshMarkets() {
+  await Promise.all([loadMarkets(), isMainTable() ? null : loadMainMarkets()]);
+}
+
+async function loadMainMarkets() {
+  try {
+    onMainMarkets((await apiGet('/v1/markets', { query: { sort: 'volume' } })).data);
+  } catch (error) {
+    showError($('[data-hero-error]'), error, { title: 'Quote refresh failed — values shown are from the last successful fetch', retry: loadMainMarkets });
+  }
+}
+
 function onMainMarkets(rows) {
+  state.mainMarkets = rows;
   renderTicker(rows);
   $('[data-stat="markets"]').textContent = integer(rows.length);
   const select = $('[data-hero-coin]');
@@ -99,7 +126,7 @@ function onMainMarkets(rows) {
     select.innerHTML = top.map((coin) => `<option value="${escapeHtml(coin)}">${escapeHtml(coin)}-USD</option>`).join('');
   }
   select.value = state.coin;
-  renderQuote();
+  refreshQuote();
 }
 
 async function loadDexs() {
@@ -126,20 +153,33 @@ async function loadSpotCount() {
 
 function setCoin(coin) {
   state.coin = coin;
-  state.lastTradeTid = null;
+  state.seenTrades = new Set();
   const select = $('[data-hero-coin]');
   if (![...select.options].some((o) => o.value === coin)) select.prepend(new Option(`${coin}-USD`, coin));
   select.value = coin;
   $('[data-feed-coin]').textContent = coin;
   $('[data-live-feed-rows]').innerHTML = '';
-  renderQuote();
+  refreshQuote();
   loadCandles();
   loadTrades();
 }
 
-function renderQuote() {
-  const row = state.mainMarkets.find((market) => market.coin === state.coin);
-  if (!row) return;
+/** Show the selected coin's quote: from the loaded lists, else fetched on its own (e.g. a HIP-3 market). */
+async function refreshQuote() {
+  const { coin } = state;
+  const listed = [...state.mainMarkets, ...state.tableMarkets].find((market) => market.coin === coin);
+  if (listed) { renderQuote(listed); return; }
+  if (state.quoteCoin !== coin) for (const name of ['last', 'change', 'meta', 'funding', 'oi', 'volume', 'oracle']) $(`[data-quote-${name}]`).textContent = '—';
+  try {
+    const { data } = await apiGet(`/v1/markets/${encodeURIComponent(coin)}`);
+    if (coin === state.coin) renderQuote(data);
+  } catch (error) {
+    if (coin === state.coin) showError($('[data-hero-error]'), error, { title: `Quote for ${coin} unavailable`, retry: refreshQuote });
+  }
+}
+
+function renderQuote(row) {
+  state.quoteCoin = row.coin;
   const d = pxDecimals(row.mark_px);
   $('[data-quote-last]').textContent = price(row.mark_px, d);
   const change = $('[data-quote-change]');
@@ -162,10 +202,10 @@ async function loadCandles() {
     if (coin !== state.coin || interval !== state.interval) return;
     errorHost.innerHTML = '';
     state.candles = result.data.map((c) => ({ t: c.time_open, o: c.open, h: c.high, l: c.low, c: c.close, v: c.volume_base }));
-    state.candleMeta = result.meta;
     $('[data-hero-provenance]').textContent = provenance(result.meta, result.elapsedMs);
     drawHero();
   } catch (error) {
+    if (coin !== state.coin || interval !== state.interval) return;
     state.candles = [];
     const canvas = $('[data-hero-chart]');
     canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
@@ -206,8 +246,9 @@ async function loadTrades() {
     const { data } = await apiGet(`/v1/markets/${encodeURIComponent(coin)}/trades`);
     if (coin !== state.coin) return;
     errorHost.innerHTML = '';
-    const fresh = state.lastTradeTid === null ? data.slice(0, 10) : data.filter((t) => t.time > state.lastTradeTid).slice(0, 10);
-    if (data.length) state.lastTradeTid = Math.max(...data.map((t) => t.time));
+    // By trade id, not time: several trades share a millisecond.
+    const fresh = data.filter((t) => !state.seenTrades.has(t.tid)).slice(0, 10);
+    state.seenTrades = new Set(data.map((t) => t.tid));
     const d = pxDecimals(data[0]?.price);
     for (const trade of fresh.reverse()) {
       const row = document.createElement('div');
@@ -285,7 +326,7 @@ const FAQ = [
   ['Do I need an API key?', 'No. The API is read-only and public. Each client IP gets a token-bucket rate limit, reported in the ratelimit-* headers, and the backend keeps its own Hyperliquid weight budget below the documented 1200 per minute.'],
   ['Why are liquidation maps, leaderboards and long trade history missing?', 'The official info API does not provide them: it answers per market or per wallet only and keeps only recent trades and the latest 5000 candles. Those datasets would need an indexer and history store this service does not run, so they are listed as unavailable instead of estimated.'],
   ['Can I place orders?', 'No. This service only reads public data. There is no order entry, no wallet connection and no signing.'],
-  ['Is there a WebSocket stream?', 'Not from this service yet. For streaming, connect to Hyperliquid’s own wss://api.hyperliquid.xyz/ws. The REST endpoints here are suitable for polling every few seconds.'],
+  ['Is there a WebSocket stream?', 'Not for clients yet. Behind the API, the latest trades and candles are kept live over Hyperliquid’s WebSocket (typically under a second old), and order books are fetched on request, so polling these REST endpoints every few seconds works well. For your own stream, connect to wss://api.hyperliquid.xyz/ws.'],
 ];
 
 function renderFaq() {
@@ -317,11 +358,7 @@ function renderFaq() {
 
 /* ----------------------------------------------------------------- boot */
 
-function every(ms, fn) {
-  setInterval(() => { if (!document.hidden) fn(); }, ms);
-}
-
-async function boot() {
+function boot() {
   initChrome();
   renderFaq();
   bindHero();
@@ -331,34 +368,14 @@ async function boot() {
   loadCatalog();
   loadDexs();
   loadSpotCount();
-  // Ticker, hero quote and stats always use the main dex sorted by volume.
-  try {
-    const main = await apiGet('/v1/markets', { query: { sort: 'volume' } });
-    state.mainMarkets = main.data;
-    onMainMarkets(main.data);
-  } catch (error) {
-    showError($('[data-hero-error]'), error, { title: 'Could not load market data', retry: boot });
-  }
-  loadMarkets();
+  refreshMarkets();
   loadCandles();
   loadTrades();
-  every(10_000, async () => {
-    const dex = $('[data-markets-dex]').value;
-    const sort = $('[data-markets-sort]').value;
-    if (dex || sort !== 'volume') {
-      try {
-        const main = await apiGet('/v1/markets', { query: { sort: 'volume' } });
-        state.mainMarkets = main.data;
-        onMainMarkets(main.data);
-      } catch (error) {
-        showError($('[data-hero-error]'), error, { title: 'Quote refresh failed — values shown are from the last successful fetch' });
-      }
-    }
-    loadMarkets();
-  });
-  every(15_000, loadCandles);
-  every(3_000, loadTrades);
-  every(30_000, loadStatus);
+  // Intervals are sized to the backend's Hyperliquid weight budget (see docs.html#limits).
+  poll(15_000, refreshMarkets);
+  poll(15_000, loadCandles);
+  poll(5_000, loadTrades);
+  poll(60_000, loadStatus);
 }
 
 boot();

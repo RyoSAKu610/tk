@@ -70,13 +70,36 @@ export function showError(host, error, { title = 'Request failed', retry = null 
   if (retry) host.querySelector('[data-retry]').addEventListener('click', retry);
 }
 
+/**
+ * Run `fn` every `ms` while the tab is visible, never overlapping itself. When
+ * the tab becomes visible again after missing a turn it runs right away, so a
+ * returning user does not look at old numbers.
+ */
+export function poll(ms, fn) {
+  let running = false;
+  let last = Date.now();
+  const run = async () => {
+    if (running || document.hidden) return;
+    running = true;
+    last = Date.now();
+    try { await fn(); } finally { running = false; }
+  };
+  setInterval(run, ms);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last >= ms) run(); });
+}
+
 /** Small "fetched at / cached" line for a response meta. */
 export function provenance(meta, elapsedMs = null) {
   if (!meta) return '';
   const fetched = meta.fetched_at ? meta.fetched_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC') : '—';
+  const ms = elapsedMs !== null ? ` · ${elapsedMs} ms` : '';
+  if (meta.delivery === 'websocket') {
+    const channels = (meta.upstream_types ?? []).map((t) => t.replace(/^ws:/, '')).join(', ');
+    return `Hyperliquid WebSocket ${channels} · live, current as of ${fetched}${ms}`;
+  }
   const cache = meta.cached ? `cache ${Math.round((meta.age_ms ?? 0) / 100) / 10} s old` : 'fresh';
   const upstream = (meta.upstream_types ?? []).join(', ');
-  return `Hyperliquid ${upstream} · fetched ${fetched} · ${cache}${elapsedMs !== null ? ` · ${elapsedMs} ms` : ''}`;
+  return `Hyperliquid ${upstream} · fetched ${fetched} · ${cache}${ms}`;
 }
 
 /** Decimals for a price so small coins keep significant digits. */

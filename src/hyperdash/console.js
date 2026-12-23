@@ -7,21 +7,20 @@
 import { $, $$, escapeHtml, price, money, signedMoney, percent, integer, timeUTC } from './lib.js';
 import { apiGet, onRequest, apiBase } from './api-client.js';
 import { drawBars, drawCandles, drawDepth, drawArea } from './charts.js';
-import { initChrome, chartTheme, showError, provenance, pxDecimals } from './common.js';
+import { initChrome, chartTheme, showError, poll, provenance, pxDecimals } from './common.js';
 import { mountPlayground, sampleAddress } from './playground.js';
 
 const VIEWS = ['status', 'market', 'wallet', 'playground', 'log'];
 const state = {
   view: 'status',
   latencies: [],
-  market: { coin: 'BTC', interval: '15m', candles: [], book: null, funding: [] },
-  wallet: { address: null, history: [] },
+  market: { coin: 'BTC', interval: '15m', candles: [], book: null, funding: [], fundingFor: null, fundingAt: 0 },
+  wallet: { address: null, history: [], loadedAt: {} },
   log: [],
   playgroundMounted: false,
 };
 
 const shortAddr = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '—');
-const every = (ms, fn) => setInterval(() => { if (!document.hidden) fn(); }, ms);
 
 /* ---------------------------------------------------------------- views */
 
@@ -56,7 +55,10 @@ async function checkStatus() {
     $('[data-st-cache]').textContent = integer(c.cacheHits);
     $('[data-st-calls]').textContent = `${integer(c.upstreamCalls)} upstream calls · ${integer(c.cacheEntries)} cached`;
     $('[data-st-count]').textContent = `${state.latencies.length} checks`;
-    $('[data-st-foot]').textContent = `retries ${c.retries} · failures ${c.failures}${c.lastError ? ` · last error ${c.lastError.code} at ${timeUTC(c.lastError.at, { seconds: true })}: ${c.lastError.detail}` : ' · no upstream errors on this instance'}`;
+    const f = data.feed ?? { state: 'unknown' };
+    const feedText = f.state === 'disabled' ? 'WebSocket feed disabled'
+      : `WebSocket ${f.healthy ? 'healthy' : f.state} · ${f.live_subscriptions ?? 0}/${f.subscriptions ?? 0} live subscriptions${f.quarantined?.length ? ` · ${f.quarantined.length} quarantined` : ''}${f.reconnects ? ` · ${f.reconnects} reconnects` : ''}`;
+    $('[data-st-foot]').textContent = `${data.runtime ?? ''} · ${feedText} · retries ${c.retries} · failures ${c.failures}${c.lastError ? ` · last error ${c.lastError.code} at ${timeUTC(c.lastError.at, { seconds: true })}: ${c.lastError.detail}` : ' · no upstream errors on this instance'}`;
     $('[data-side-status]').textContent = `${data.upstream_latency_ms} ms`;
     $('[data-side-meter]').style.width = `${Math.min(100, (c.weightUsedLastMinute / c.weightBudgetPerMin) * 100).toFixed(1)}%`;
     $('[data-side-note]').textContent = `${integer(c.weightUsedLastMinute)} / ${integer(c.weightBudgetPerMin)} weight in the last minute`;
@@ -86,12 +88,14 @@ async function loadMarket() {
   const enc = encodeURIComponent(coin);
   const errorHost = $('[data-mk-error]');
   $('[data-mk-title]').textContent = `${coin} · ${interval} candles`;
+  // Funding prints once an hour: refetch it on a coin change or every 5 min, not on every refresh.
+  const refreshFunding = state.market.fundingFor !== coin || Date.now() - state.market.fundingAt > 300_000;
   const [ctx, candles, book, trades, funding] = await Promise.allSettled([
     apiGet(`/v1/markets/${enc}`),
     apiGet(`/v1/markets/${enc}/candles`, { query: { interval, limit: 160 } }),
     apiGet(`/v1/markets/${enc}/book`),
     apiGet(`/v1/markets/${enc}/trades`),
-    apiGet(`/v1/markets/${enc}/funding`),
+    refreshFunding ? apiGet(`/v1/markets/${enc}/funding`) : Promise.resolve(null),
   ]);
   if (coin !== state.market.coin || interval !== state.market.interval) return;
   const failures = [ctx, candles, book, trades, funding].filter((r) => r.status === 'rejected')
@@ -138,11 +142,14 @@ async function loadMarket() {
     $('[data-mk-book-meta]').textContent = book.reason.message;
   }
 
-  if (funding.status === 'fulfilled') {
+  if (funding.status === 'fulfilled' && funding.value) {
     state.market.funding = funding.value.data.map((f) => ({ ...f, pct: f.funding_rate_1h * 100 }));
-    $('[data-mk-funding-meta]').textContent = `${funding.value.data.length} hourly prints`;
-  } else {
+    state.market.fundingFor = coin;
+    state.market.fundingAt = Date.now();
+    $('[data-mk-funding-meta]').textContent = `${funding.value.data.length} hourly prints · fetched ${funding.value.meta.fetched_at?.slice(11, 19) ?? '—'} UTC`;
+  } else if (funding.status === 'rejected') {
     state.market.funding = [];
+    state.market.fundingFor = null;
     $('[data-mk-funding-meta]').textContent = funding.reason.message;
   }
 
@@ -198,18 +205,27 @@ async function loadCoinList() {
 
 function setWallet(address) {
   state.wallet.address = address.toLowerCase();
+  state.wallet.loadedAt = {};
   $('[data-wallet-form] input').value = state.wallet.address;
   if (location.hash !== '#wallet') location.hash = '#wallet';
   else loadWallet();
 }
 
-async function loadWallet() {
+/**
+ * Margin, positions and orders are cheap and refresh every time. Fills cost up
+ * to 120 Hyperliquid weight per call, so the periodic refresh takes them only
+ * every 2 min (and the portfolio chart every 5 min); a manual load takes all.
+ */
+async function loadWallet({ periodic = false } = {}) {
   const address = state.wallet.address;
   if (!address) return;
+  const due = (key, ms) => !periodic || Date.now() - (state.wallet.loadedAt[key] ?? 0) >= ms;
+  const withFills = due('fills', 120_000);
   const base = `/v1/accounts/${address}`;
   const errorHost = $('[data-wl-error]');
   const [summary, positions, orders, fills] = await Promise.allSettled([
-    apiGet(base), apiGet(`${base}/positions`), apiGet(`${base}/open-orders`), apiGet(`${base}/fills`, { query: { limit: 50 } }),
+    apiGet(base), apiGet(`${base}/positions`), apiGet(`${base}/open-orders`),
+    withFills ? apiGet(`${base}/fills`, { query: { limit: 50 } }) : Promise.resolve(null),
   ]);
   if (address !== state.wallet.address) return;
   const failures = [summary, positions, orders, fills].filter((r) => r.status === 'rejected');
@@ -264,8 +280,11 @@ async function loadWallet() {
   }
 
   const fl = $('[data-wl-fills]');
-  if (fills.status === 'fulfilled') {
-    $('[data-wl-fills-meta]').textContent = `latest ${fills.value.data.length}`;
+  if (fills.status === 'fulfilled' && !fills.value) {
+    // Not due yet: keep the table; its header says when it was fetched.
+  } else if (fills.status === 'fulfilled') {
+    state.wallet.loadedAt.fills = Date.now();
+    $('[data-wl-fills-meta]').textContent = `latest ${fills.value.data.length} · fetched ${fills.value.meta.fetched_at?.slice(11, 19) ?? '—'} UTC`;
     fl.innerHTML = fills.value.data.map((f) => `<tr>
       <td class="mono">${new Date(f.time).toISOString().slice(5, 19).replace('T', ' ')}</td>
       <td class="coin">${escapeHtml(f.coin)}</td><td>${escapeHtml(f.direction)}${f.liquidation ? ' · LIQ' : ''}</td>
@@ -277,7 +296,7 @@ async function loadWallet() {
     $('[data-wl-fills-meta]').textContent = 'error';
     fl.innerHTML = `<tr><td colspan="7" class="down">${escapeHtml(fills.reason.message)}</td></tr>`;
   }
-  loadPortfolio();
+  if (due('portfolio', 300_000)) await loadPortfolio();
 }
 
 async function loadPortfolio() {
@@ -287,6 +306,7 @@ async function loadPortfolio() {
     const result = await apiGet(`/v1/accounts/${address}/portfolio`, { query: { window } });
     if (address !== state.wallet.address) return;
     state.wallet.history = result.data.history;
+    state.wallet.loadedAt.portfolio = Date.now();
     $('[data-wl-portfolio-meta]').textContent = `${result.data.history.length} points · volume ${money(result.data.volume, { compact: true })}`;
   } catch (error) {
     state.wallet.history = [];
@@ -383,9 +403,10 @@ function boot() {
   showView(location.hash.slice(1) || 'status');
   checkStatus();
   loadCoinList();
-  every(15_000, checkStatus);
-  every(5_000, () => { if (state.view === 'market') loadMarket(); });
-  every(10_000, () => { if (state.view === 'wallet' && state.wallet.address) loadWallet(); });
+  // Intervals are sized to the backend's Hyperliquid weight budget (see docs.html#limits).
+  poll(30_000, checkStatus);
+  poll(10_000, () => (state.view === 'market' ? loadMarket() : null));
+  poll(30_000, () => (state.view === 'wallet' && state.wallet.address ? loadWallet({ periodic: true }) : null));
 }
 
 boot();
