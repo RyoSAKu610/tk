@@ -510,6 +510,31 @@ test('a rate-limited call is retried until the deadline, not just HL_MAX_RETRIES
   assert.equal((await run(1, { HL_MAX_RETRIES: '0' })).outcome, 'upstream_rate_limited', '0 still means no retries');
 });
 
+test('while Hyperliquid is down, calls ask once and clients are told so instead of being rate limited', async () => {
+  // Seen live on 2026-12-24: Hyperliquid answered 502 for minutes and clients got "used its share" 429s for it.
+  const clock = { t: 1_800_000_000_000 };
+  let status = 502;
+  const { get, calls } = makeApi({ ...marketRoutes, metaAndAssetCtxs: () => (status === 200 ? [META, CTXS] : new Response('<html>', { status })) },
+    { CLIENT_WEIGHT_PER_MIN: '300', CLIENT_BURST: '100' }, clock);
+  const asked = () => calls.filter((c) => c.type === 'metaAndAssetCtxs').length;
+  assert.equal((await get('/v1/markets')).status, 502);
+  assert.equal(asked(), 3, 'a short failure is retried');
+  for (let i = 0; i < 20; i += 1) {
+    clock.t += 2_000;
+    const r = await get('/v1/markets');
+    assert.deepEqual([r.status, r.body.code], [502, 'upstream_error'], `request ${i}`);
+  }
+  assert.ok(asked() <= 3 + 20 + 6, `asked ${asked()} times`);
+  status = 200;
+  assert.equal((await get('/v1/markets')).status, 200, 'works as soon as Hyperliquid is back');
+
+  // Errors that may come from the request itself still count against the client.
+  status = 500;
+  const seen = new Set();
+  for (let i = 0; i < 8; i += 1) { clock.t += 6_000; seen.add((await get('/v1/markets')).status); }
+  assert.ok(seen.has(429), [...seen].join());
+});
+
 test('retries stop before the overall deadline so clients see our error, not their own timeout', async () => {
   const clock = { t: 1_800_000_000_000 };
   const start = clock.t;
