@@ -17,7 +17,10 @@ const base = (args.find((a) => !a.startsWith('--')) ?? 'http://127.0.0.1:4173').
 const direct = !args.includes('--no-direct');
 const HL = 'https://api.hyperliquid.xyz/info';
 const HL_WS = 'wss://api.hyperliquid.xyz/ws';
-const MAX_AGE_MS = 60_000;
+/** Most endpoints cache for up to 60 s; the rest is margin, so an answer at the end of its cache time is not an alarm. */
+const MAX_AGE_MS = 75_000;
+/** A healthy stream shows life every few seconds. */
+const MAX_STREAM_AGE_MS = 30_000;
 
 const results = [];
 const samples = [];
@@ -34,7 +37,7 @@ function record(name, ok, detail) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name.padEnd(46)} ${detail}`);
 }
 
-async function check(name, path, validate, { sample = false } = {}) {
+async function check(name, path, validate, { sample = false, maxAgeMs = MAX_AGE_MS } = {}) {
   try {
     const r = await get(path);
     if (r.status !== 200) {
@@ -45,7 +48,7 @@ async function check(name, path, validate, { sample = false } = {}) {
     const age = Date.now() - fetched;
     const problems = [];
     if (!Number.isFinite(fetched)) problems.push('meta.fetched_at missing');
-    else if (age > MAX_AGE_MS) problems.push(`stale: fetched ${Math.round(age / 1000)} s ago`);
+    else if (age > maxAgeMs) problems.push(`stale: fetched ${Math.round(age / 1000)} s ago`);
     if (![HL, HL_WS].includes(r.body.meta?.source)) problems.push(`unexpected source ${r.body.meta?.source}`);
     const message = validate(r.body.data, r.body.meta);
     if (message) problems.push(message);
@@ -98,7 +101,8 @@ const trades = await check('trades: BTC', '/v1/markets/BTC/trades', (d) => (d.le
 await check('funding: BTC 24h', '/v1/markets/BTC/funding', (d) => (d.length >= 20 ? null : `only ${d.length} prints`));
 await check('spot: markets', '/v1/spot/markets?limit=5', (d) => (d.length === 5 ? null : 'bad spot rows'));
 await check('spot: HYPE/USDC book', `/v1/markets/${encodeURIComponent('HYPE/USDC')}/book`, (d) => (d.kind === 'spot' && d.bids.length ? null : 'not a spot book'));
-await check('dexs', '/v1/dexs', (d) => (d[0]?.full_name === 'Hyperliquid' ? null : 'main dex missing'));
+// The list of DEXs is cached for 5 minutes by design, so a server in use may answer with an older copy.
+await check('dexs', '/v1/dexs', (d) => (d[0]?.full_name === 'Hyperliquid' ? null : 'main dex missing'), { maxAgeMs: 300_000 + MAX_AGE_MS });
 
 const address = trades?.data?.find((t) => t.buyer)?.buyer;
 if (address) {
@@ -125,7 +129,7 @@ async function expectLive(name, path, rounds = 6) {
     last = r;
     if (r.status === 200 && r.body.meta?.delivery === 'websocket') {
       const age = Date.now() - Date.parse(r.body.meta.fetched_at);
-      record(name, r.body.meta.source === HL_WS && age < MAX_AGE_MS, `round ${i + 1} · source ${r.body.meta.source} · ${r.body.meta.upstream_types.join(',')} · data current as of ${Math.round(age / 1000)} s ago`);
+      record(name, r.body.meta.source === HL_WS && age < MAX_STREAM_AGE_MS, `round ${i + 1} · source ${r.body.meta.source} · ${r.body.meta.upstream_types.join(',')} · data current as of ${Math.round(age / 1000)} s ago`);
       if (sample) samples.push({ path, delivery: 'websocket', fetched_at: r.body.meta.fetched_at, data: Array.isArray(r.body.data) ? r.body.data.slice(0, 2) : r.body.data });
       return;
     }

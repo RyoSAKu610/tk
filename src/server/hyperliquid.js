@@ -6,7 +6,12 @@
  * - Retries with exponential backoff + jitter for network errors, timeouts,
  *   HTTP 429, 5xx and empty (`null`) bodies. Other 4xx are never retried.
  * - After HTTP 429 every call pauses for a growing cooldown instead of
- *   hammering an IP limit that is already exhausted.
+ *   hammering an IP limit that is already exhausted. The pause stops growing
+ *   at a quarter of the call deadline, so a waiting call gets several tries:
+ *   on shared outgoing IPs (Workers) other people's traffic causes 429s too,
+ *   and longer pauses would only keep this site down after the limit clears.
+ * - While Hyperliquid is down (only failures for more than 5 s) each call asks
+ *   once instead of retrying, and such failures are not charged to the client.
  * - Client-side weight budget that mirrors Hyperliquid's documented IP limits
  *   (1200 weight/min; l2Book/allMids/clearinghouseState/… weigh 2, most info
  *   requests 20, plus per-item surcharges). When the budget is spent the call
@@ -121,7 +126,11 @@ export function createHyperliquidClient({
   let cacheBytes = 0;
   const inflight = new Map();
   let cooldownUntil = 0;
+  let cooldownSetAt = -Infinity;
   let rateLimitedInARow = 0;
+  let downSince = null; // first of the outage failures since Hyperliquid last answered
+  let downSeenAt = -Infinity;
+  const maxCooldownMs = Math.min(30_000, config.deadlineMs / 4);
   const stats = {
     requests: 0, upstreamCalls: 0, cacheHits: 0, retries: 0, failures: 0,
     lastSuccessAt: null, lastFailureAt: null, lastError: null, lastLatencyMs: null,
@@ -213,8 +222,10 @@ export function createHyperliquidClient({
         );
         failure.retryable = response.status === 429 || response.status >= 500;
         if (response.status === 429) {
-          rateLimitedInARow += 1;
-          const pause = Math.min(30_000, 2_000 * 2 ** (rateLimitedInARow - 1));
+          // Calls that were already under way when the pause began are part of the same refusal.
+          rateLimitedInARow = started > cooldownSetAt ? rateLimitedInARow + 1 : Math.max(1, rateLimitedInARow);
+          const pause = Math.min(maxCooldownMs, 2_000 * 2 ** (rateLimitedInARow - 1));
+          cooldownSetAt = now();
           cooldownUntil = Math.max(cooldownUntil, now() + pause);
           failure.retryAfterMs = pause;
           logger.warn('upstream.cooldown', { pause_ms: pause });
@@ -222,6 +233,7 @@ export function createHyperliquidClient({
         throw failure;
       }
       rateLimitedInARow = 0;
+      downSince = null;
       let data;
       try {
         data = JSON.parse(text);
@@ -301,7 +313,14 @@ export function createHyperliquidClient({
         // A refused or failed call still counts against Hyperliquid's IP limit;
         // a budget refusal never reached Hyperliquid and holds no reservation.
         settle(reservation, baseWeight(type));
-        payer?.settle(debit, baseWeight(type));
+        // An unreachable or down Hyperliquid (seen live: 502 for minutes) is not the client's usage.
+        const outage = error.code === 'upstream_unreachable' || [502, 503, 504].includes(error.upstreamStatus);
+        payer?.settle(debit, outage ? 0 : baseWeight(type));
+        if (outage || error.code === 'upstream_timeout') {
+          if (downSince === null || now() - downSeenAt > 15_000) downSince = now();
+          downSeenAt = now();
+        }
+        const down = downSince !== null && now() - downSince > 5_000;
         weight += baseWeight(type);
         error.attempts = attempts;
         const backoff = config.retryBaseMs * 2 ** (attempts - 1);
@@ -309,7 +328,7 @@ export function createHyperliquidClient({
         // Only retry when a useful amount of time is left before the caller's deadline. After a 429
         // the shared cooldown already paces the calls, so that deadline is the only limit: many
         // requests may be waiting for this one answer, and giving up early fails all of them.
-        const mayRetry = attempts <= config.maxRetries || (error.code === 'upstream_rate_limited' && config.maxRetries > 0);
+        const mayRetry = (attempts <= config.maxRetries && !down) || (error.code === 'upstream_rate_limited' && config.maxRetries > 0);
         const retryable = error.retryable && mayRetry && now() + pause + 1_000 < deadline;
         logger[retryable ? 'warn' : 'error']('upstream.fail', {
           type, attempts, code: error.code, upstream_status: error.upstreamStatus, detail: error.message, will_retry: retryable,
