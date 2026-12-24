@@ -1,5 +1,27 @@
 # Handoff
 
+## 2026-12-24 本番反映の結果(PR #7 は 12-23 04:10 UTC にマージ済み、PR #8 で監視を修正)
+
+**本番は `38da465`(Durable Object + WebSocket)で動いている。** https://tk.monokuma3910.workers.dev
+
+| 確認(すべて本番・実データ) | 結果 |
+|---|---|
+| 12-23 `verify-live` | 26/26 |
+| 12-23 `soak` 10分 | 失敗 0/250、約定の欠け 0/368、確定足の不一致 0/1160、板の古さ最大 1.0秒、429 の再試行 3回 |
+| 12-23 ブラウザ(トップ・Docs・Console、スマホ幅) | JS エラー・API エラー 0件 |
+| 12-24 `soak` 10分(反映の翌日) | 実行中。次のコミットで記載 |
+
+### 本番で分かったこと
+1. **Hyperliquid の 429 が、自分の使用量と関係なく起きる。** 12-24 06:25 UTC の監視で、起動直後の1件目(2 weight)から待たされ、資金調達履歴が `503 upstream_rate_limited` になった。Cloudflare の送信元 IP はほかの利用者と共有なので、その通信で上限(1200/分/IP)に達したとみられる。多くは再試行で吸収できるが、ゼロにはできない。確実に避けるには専用 IP の VM(`deploy/vm/`)で動かす
+2. **監視の誤判定(PR #8 で修正)。** `/v1/dexs` は設計どおり5分キャッシュするのに、`verify-live` は60秒より古いと失敗にしていた。手元では毎回起動直後に試していたため気づかなかった
+3. **`monitor.yml` は毎時の設定だが、GitHub の定期実行は間引かれる。** 12-23 04:23〜12-24 07:43 UTC の27時間で、動いたのは4回。公開リポジトリでは60日間更新が無いと自動で停止する(`sync-research.yml` は停止済み)
+4. **PR の「Workers Builds: tk」の失敗は Durable Object とは無関係**(12-22 の記述は誤り)。Durable Object が無い `7de0cdf`(11-26)でも、デプロイ後の PR #8 でも失敗している。11-23 以降、main だけが成功し、ほかのブランチはすべて失敗。Cloudflare の管理画面の「本番以外のブランチ」用の設定が原因の可能性が高い(ログは未確認)。本番には影響しない
+
+### 未検証
+- `GATEWAY_ENABLED="false"` への切り替えは手元の Workers ランタイムで確認済みだが、本番では試していない
+
+---
+
 ## 2026-12-22 総点検(ブランチ `handoff/cloud-vm`、PR #7)
 
 ### 見つけて直した不具合
@@ -39,9 +61,9 @@
 **コミットの revert では戻せない。** Durable Object のクラスを一度デプロイすると、それより前の版には戻れない(Cloudflare の仕様)。問題が出たら `wrangler.jsonc` の `GATEWAY_ENABLED` を `"false"` にして push する。Durable Object を使わず、REST だけで動く。クラスと `migrations` は消さないこと。
 
 ### 未検証
-- **本番(Cloudflare 上の Durable Object)での動作。** マージ後に `npm run verify:live -- https://tk.monokuma3910.workers.dev` と `npm run soak -- https://tk.monokuma3910.workers.dev 10`
-- PR のプレビュービルドは失敗する。公式ドキュメントで確認済みの仕様(新しい Durable Object クラスを含む版はアップロードできず、本番の `wrangler deploy` が必要)
-- Cloudflare の送信元 IP から見た Hyperliquid の制限に、他の利用者の通信が影響するか
+- ~~本番での動作~~ → 12-23 に検証済み(上を参照)
+- ~~PR のプレビュービルドの失敗は Durable Object の仕様~~ → 誤り(上の 2026-12-24 の4を参照)
+- ~~Cloudflare の送信元 IP で、他の利用者の通信が影響するか~~ → 影響するとみられる(上の 2026-12-24 の1を参照)
 
 ### 知っておくこと: Cloudflare の無料プラン
 Durable Object は 10万リクエスト/日・13,000 GB-s/日まで(公式)。超えると API がエラーになる。ランディングを1つ開いたままにすると約21リクエスト/分 = 約3万/日(タブが裏にあるときは止まる)。常時接続の WebSocket は約 11,000 GB-s/日。**常時3〜4画面を超えて使うなら有料プラン(Workers Paid)か VM が必要。**
