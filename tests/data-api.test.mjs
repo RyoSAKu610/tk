@@ -441,18 +441,46 @@ test('after HTTP 429 all calls pause: they wait it out when time allows and are 
   assert.equal((await get('/v1/markets/mids')).status, 200, 'a short cooldown is waited out');
   assert.ok(midsAt[0] >= asked + pause - 1000 && midsAt[0] > asked + 1000, `asked Hyperliquid ${midsAt[0] - asked} ms after the 429`);
 
-  // Keep failing until the cooldown is longer than a request may take.
-  let refused;
-  for (let i = 0; i < 6; i += 1) { clock.t += 1_100; refused = await get('/v1/status'); }
-  const sent = calls.length;
-  const other = await get('/v1/markets/mids');
-  assert.equal(other.status, 503, 'refused locally when the cooldown outlasts the deadline');
+  // However long the refusals last, the pause stays short enough for other requests to wait it out.
+  for (let i = 0; i < 6; i += 1) { clock.t += 1_100; assert.equal((await get('/v1/status')).status, 503); }
+  const before = clock.t;
+  assert.equal((await get('/v1/markets/mids')).status, 200, 'other data stays available during a long refusal');
+  assert.ok(clock.t - before <= 3_500, `waited ${clock.t - before} ms`);
+
+  // With too little time to wait and still ask, the call is refused without reaching Hyperliquid.
+  const short = makeApi({ exchangeStatus: () => json(null, 429), allMids: () => ({ BTC: '1' }) }, { HL_DEADLINE_MS: '1000' }, { t: 1_800_000_000_000 });
+  assert.equal((await short.get('/v1/status')).status, 503);
+  const sent = short.calls.length;
+  const other = await short.get('/v1/markets/mids');
+  assert.equal(other.status, 503);
   assert.equal(other.body.code, 'upstream_rate_limited');
   assert.ok(Number(other.response.headers.get('retry-after')) >= 1);
-  assert.equal(calls.length, sent);
-  assert.equal(refused.status, 503);
-  clock.t += 31_000;
-  assert.equal((await get('/v1/markets/mids')).status, 200, 'recovers after the cooldown');
+  assert.equal(short.calls.length, sent);
+});
+
+test('a call refused every time is tried four times within the deadline, and simultaneous 429s count as one', async () => {
+  // Seen in production on 2026-12-24: pauses of 2, 4, then 8 s gave up after 6 s, with half of the deadline unused.
+  const run = async (refusals, parallel = 1) => {
+    const clock = { t: 1_800_000_000_000 };
+    const start = clock.t;
+    const sleeps = [];
+    let asked = 0;
+    const client = createHyperliquidClient({
+      config: loadConfig({}), logger: silentLogger, now: () => clock.t, sleep: async (ms) => { sleeps.push(ms); clock.t += ms; },
+      fetchImpl: async () => { asked += 1; const n = asked; clock.t += 300; await null; return n <= refusals ? json(null, 429) : json([META, CTXS]); },
+    });
+    const calls = Array.from({ length: parallel }, (_, i) => client.info({ type: 'metaAndAssetCtxs', dex: `d${i}` }).then(() => 'ok', (error) => error.code));
+    return { outcomes: await Promise.all(calls), asked, sleeps, took: clock.t - start };
+  };
+  const recovered = await run(3);
+  assert.deepEqual(recovered.outcomes, ['ok'], 'the fourth try is made and answers');
+  assert.equal(recovered.asked, 4);
+  const never = await run(Infinity);
+  assert.deepEqual([never.outcomes[0], never.asked], ['upstream_rate_limited', 4]);
+  assert.ok(never.took <= 12_000, `took ${never.took} ms`);
+  const together = await run(3, 3);
+  assert.deepEqual(together.outcomes, ['ok', 'ok', 'ok']);
+  assert.ok(Math.max(...together.sleeps) <= 2_500, `three simultaneous 429s paused ${together.sleeps} ms`);
 });
 
 test('a rate-limited call is retried until the deadline, not just HL_MAX_RETRIES times', async () => {
