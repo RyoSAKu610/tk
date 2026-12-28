@@ -10,7 +10,7 @@
 - `src/server/` — API本体。`hyperliquid.js`(上流 REST: タイムアウト・再試行・重み予算・キャッシュ)、`feed.js`(Hyperliquid WebSocket: 約定・ローソク足のみ)、`api.js`(`/v1` ルート・正規化・エラー)、`config.js`(環境変数の検証)、`security-headers.js`、`logger.js`
 - `src/worker/index.js` — Cloudflare Worker の入口。`/v1` は1つの Durable Object `ApiGateway` に転送する(キャッシュ・予算・制限・WebSocket を全体で共有するため)。`tools/serve.mjs` — Node(ローカル/VM)の入口。どちらも同じ `createApi()` を使う
 - `src/hyperdash/` — フロント(`landing.js`・`docs.js`・`console.js`・`playground.js`・`api-client.js`・`common.js`、CSS とスキン Dash / Terminal)
-- `tests/data-api.test.mjs`・`tests/feed.test.mjs` — API と WebSocket フィードのユニットテスト。`tools/verify-live.mjs` — 実データでの E2E(26項目、WebSocket 配信の確認を含む)。`.github/workflows/ci.yml`(CI)・`monitor.yml`(毎時の本番監視)
+- `tests/data-api.test.mjs`・`tests/feed.test.mjs` — API と WebSocket フィードのユニットテスト。`tools/verify-live.mjs` — 実データでの E2E(26項目、WebSocket 配信の確認を含む)。`.github/workflows/ci.yml`(CI)・`monitor.yml`(本番監視。毎時の設定だが、GitHub が間引くので実際は1日数回)
 
 ## コマンド
 - `npm test` — ユニットテスト+ビルド(全件 pass が前提)
@@ -35,6 +35,7 @@
 - WebSocket から返すのは「ソケット健全・購読受理済み・受理後の REST で seed 済み」のときだけ。切断したら受信済みデータは全部捨てる。この条件を緩めない。無効な購読を送ると Hyperliquid は接続ごと切るので、購読前にコイン名を検証する
 - **板と mids を WebSocket に移さない。** Hyperliquid の配信は `l2Book` が約18秒おき、`allMids` が約12秒おき(2026-12-22 実測)。REST の板は 2 weight で遅れ約0.3秒
 - 鮮度の確認は、こちらの取得時刻(`meta.fetched_at`)ではなく**データ自体の時刻**と公式との突き合わせで行う(`verify:live` と `soak`)。取得時刻だけ見て、板が18秒古いことを見逃した前例がある
+- 本番(Workers)の送信元 IP は他の利用者と共有なので、自分の使用量が少なくても Hyperliquid の 429 は起きる(2026-12-24 確認)。確実に避けるなら専用 IP の VM
 - **ロールバックは revert ではなく `GATEWAY_ENABLED="false"`。** Durable Object のクラスと `migrations` は消さない(Cloudflare はクラス作成前の版に戻せない)
 - デザインの2案(Dash / Terminal)は維持する
 - サービス名 Ticksmith は、実在サービスの名前・料金表・ドメインを名乗らないために付けた仮名。変えるなら3つの HTML のブランド表記

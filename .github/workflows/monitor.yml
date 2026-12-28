@@ -1,6 +1,8 @@
 name: Production monitor
 
-# Hourly end-to-end check of the live site against real Hyperliquid data
+# Scheduled hourly, but GitHub skips many scheduled runs (4 ran in the first 27 h), and in a
+# public repository it disables them after 60 days without activity.
+# End-to-end check of the live site against real Hyperliquid data
 # (tools/verify-live.mjs: every endpoint, freshness, WebSocket delivery, error
 # paths, and price and trades cross-checked against Hyperliquid directly). A failed run is
 # the alert: GitHub notifies by email/app per your notification settings.
