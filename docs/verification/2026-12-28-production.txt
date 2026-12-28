@@ -1,0 +1,99 @@
+Real Hyperliquid data. Production = https://tk.monokuma3910.workers.dev running 28563bc (PR #8 merged 2026-12-28 06:49 UTC).
+
+=== 1. Live check right after the deploy ===
+Verifying https://tk.monokuma3910.workers.dev at 2026-12-28T06:50:23.208Z
+
+PASS  health: server alive                           HTTP 200 · runtime cloudflare-durable-object · up 7 s
+PASS  status: Hyperliquid reachable                  343 ms · fresh · fetched 2026-12-28T06:50:23.855Z
+PASS  markets: perp list                             347 ms · fresh · fetched 2026-12-28T06:50:24.198Z
+PASS  markets/BTC: context                           356 ms · cache · fetched 2026-12-28T06:50:24.198Z
+PASS  markets/mids                                   371 ms · fresh · fetched 2026-12-28T06:50:24.878Z
+PASS  candles: BTC 1h x24                            517 ms · fresh · fetched 2026-12-28T06:50:25.431Z
+PASS  book: ETH, current                             342 ms · fresh · fetched 2026-12-28T06:50:25.779Z
+PASS  trades: BTC                                    407 ms · fresh · fetched 2026-12-28T06:50:26.190Z
+PASS  funding: BTC 24h                               339 ms · fresh · fetched 2026-12-28T06:50:26.531Z
+PASS  spot: markets                                  608 ms · fresh · fetched 2026-12-28T06:50:27.125Z
+PASS  spot: HYPE/USDC book                           397 ms · fresh · fetched 2026-12-28T06:50:27.534Z
+PASS  dexs                                           309 ms · fresh · fetched 2026-12-28T06:50:27.846Z
+
+Wallet under test (buyer of the latest BTC trade): 0xbb160cb61e694570f9d570f9fcde7c61dd2143ad
+PASS  account: summary                               309 ms · fresh · fetched 2026-12-28T06:50:28.157Z
+PASS  account: positions                             265 ms · cache · fetched 2026-12-28T06:50:28.157Z
+PASS  account: open orders                           329 ms · fresh · fetched 2026-12-28T06:50:28.750Z
+PASS  account: fills                                 421 ms · fresh · fetched 2026-12-28T06:50:29.164Z
+PASS  account: funding                               351 ms · fresh · fetched 2026-12-28T06:50:29.503Z
+PASS  account: ledger                                826 ms · fresh · fetched 2026-12-28T06:50:30.051Z
+PASS  account: portfolio                             363 ms · fresh · fetched 2026-12-28T06:50:30.710Z
+
+PASS  feed: BTC trades via WebSocket                 round 1 · source wss://api.hyperliquid.xyz/ws · ws:trades · data current as of 1 s ago
+PASS  feed: BTC 1m candles via WebSocket             round 2 · source wss://api.hyperliquid.xyz/ws · ws:candle · data current as of 1 s ago
+
+PASS  error: unknown market → 404                    HTTP 404 not_found: Unknown market NOTACOIN. List markets with /v1/markets or /v1/spot/markets.
+PASS  error: bad address → 400                       HTTP 400 invalid_parameter: address must be a 0x-prefixed 40-hex-character wallet address
+PASS  error: bad interval → 400                      HTTP 400 invalid_parameter: interval must be one of 1m, 3m, 5m, 15m, 30m, 1h, 2h, 4h, 8h, 12h, 1d, 3d, 1w, 1M
+PASS  cross-check: BTC mid vs Hyperliquid book       site 48346.5 vs direct 48346.5 (0.000 %)
+PASS  cross-check: BTC trades complete               10/10 of Hyperliquid's latest trades present (websocket)
+
+Sample responses (truncated):
+{"path":"/v1/status","fetched_at":"2026-12-28T06:50:23.855Z","upstream_types":["exchangeStatus"],"data":{"status":"ok","upstream_time":1798440623648,"special_statuses":null,"upstream_latency_ms":77,"runtime":"cloudflare-durable-object","started_at":"2026-12-28T06:50:16.167Z","client":{"requests":1,"upstreamCalls":1,"cacheHits":0,"retries":0,"failures":0,"lastSuccessAt":1798440623855,"lastFailureAt":null,"lastError":null,"lastLatencyMs":77,"weightUsedLastMinute":2,"weightBudgetPerMin":900,"cacheEntries":1,"cacheBytes":45,"cooldownMs":0},"feed":{"url":"wss://api.hyperliquid.xyz/ws","state":"idle","healthy":false,"connected_at":null,"last_activity_at":null,"subscriptions":0,"max_subscriptions":200,"live_subscriptions":0,"quarantined":[],"reconnects":0,"last_error":null}}}
+{"path":"/v1/markets?limit=5","fetched_at":"2026-12-28T06:50:24.198Z","upstream_types":["metaAndAssetCtxs"],"data":[{"coin":"BTC","dex":"","mark_px":48345.7,"oracle_px":48364.4,"mid_px":48347.5,"prev_day_px":49317,"change_24h_pct":-1.9695034166717418,"funding_rate_1h":0.0000125,"premium":-0.0003246189,"open_interest":50463.5144,"open_interest_usd":2439693928.12808,"volume_24h_usd":2631903481.5628614,"volume_24h_base":53265.38973,"impact_bid_px":48347,"impact_ask_px":48348.7,"max_leverage":40,"sz_decimals":5,"only_isolated":false,"delisted":false},{"coin":"ETH","dex":"","mark_px":1549.4,"oracle_px":1550.07,"mid_px":1549.45,"prev_day_px":1581.8,"change_24h_pct":-2.0482994057402872,"funding_rate_1h":0.0000125,"premium":-0.0003677253,"open_interest":652912.0242,"open_interest_usd":1011621890.29548,"volume_24h_usd":645842687.4140399,"volume_24h_base":407658.9550000001,"impact_bid_px":1549.4,"impact_ask_px":1549.5,"max_leverage":25,"sz_decimals":4,"only_isolated":false,"delisted":false}]}
+{"path":"/v1/markets/BTC","fetched_at":"2026-12-28T06:50:24.198Z","upstream_types":["meta","metaAndAssetCtxs"],"data":{"coin":"BTC","dex":"","mark_px":48345.7,"oracle_px":48364.4,"mid_px":48347.5,"prev_day_px":49317,"change_24h_pct":-1.9695034166717418,"funding_rate_1h":0.0000125,"premium":-0.0003246189,"open_interest":50463.5144,"open_interest_usd":2439693928.12808,"volume_24h_usd":2631903481.5628614,"volume_24h_base":53265.38973,"impact_bid_px":48347,"impact_ask_px":48348.7,"max_leverage":40,"sz_decimals":5,"only_isolated":false,"delisted":false}}
+{"path":"/v1/markets/BTC/candles?interval=1h&limit=24","fetched_at":"2026-12-28T06:50:25.431Z","upstream_types":["candleSnapshot"],"data":[{"time_open":1798354800000,"time_close":1798358399999,"open":49317,"high":49654,"low":49316,"close":49582,"volume_base":2022.495,"trades":13589},{"time_open":1798358400000,"time_close":1798361999999,"open":49584,"high":49907,"low":49527,"close":49752,"volume_base":2066.20137,"trades":14313}]}
+{"path":"/v1/markets/BTC/trades","fetched_at":"2026-12-28T06:50:26.190Z","upstream_types":["recentTrades"],"data":[{"time":1798440598928,"coin":"BTC","side":"sell","price":48329,"size":0.01144,"notional_usd":552.88376,"buyer":"0xbb160cb61e694570f9d570f9fcde7c61dd2143ad","seller":"0xe2ac7cb6f6dcbf378631282c84dd934f66403f1b","hash":"0x2f8a8e77ff4183763104044bf0311302034d005d9a44a248d35339cabe455d60","tid":977783190053803},{"time":1798440598928,"coin":"BTC","side":"sell","price":48329,"size":0.018,"notional_usd":869.9219999999999,"buyer":"0xc6d7fdfbcb55d6cad6570c5838de394d2aa24015","seller":"0xe2ac7cb6f6dcbf378631282c84dd934f66403f1b","hash":"0x2f8a8e77ff4183763104044bf0311302034d005d9a44a248d35339cabe455d60","tid":825284031157644}]}
+{"path":"/v1/accounts/0xbb160cb61e694570f9d570f9fcde7c61dd2143ad","fetched_at":"2026-12-28T06:50:28.157Z","upstream_types":["clearinghouseState","spotClearinghouseState"],"data":{"address":"0xbb160cb61e694570f9d570f9fcde7c61dd2143ad","dex":"","time":1798440627883,"account_value":2621.866499,"total_notional":7439.79024,"total_raw_usd":10061.656739,"margin_used":1487.958048,"maintenance_margin":92.997378,"withdrawable":1133.908451,"positions":1,"spot_balances":[]}}
+{"path":"/v1/accounts/0xbb160cb61e694570f9d570f9fcde7c61dd2143ad/fills?limit=5","fetched_at":"2026-12-28T06:50:29.164Z","upstream_types":["userFills","userFillsByTime"],"data":[{"time":1798440602031,"coin":"BTC","side":"buy","direction":"Close Short","price":48329,"size":0.00246,"notional_usd":118.88934,"start_position":-0.15634,"closed_pnl":-0.05535,"fee":-0.003566,"fee_token":"USDC","crossed":false,"liquidation":null,"hash":"0x0000000000000000000000000000000000000000000000000000000000000000","oid":644232190525,"tid":816781105189367,"twap_id":null},{"time":1798440601009,"coin":"BTC","side":"buy","direction":"Close Short","price":48329,"size":0.00024,"notional_usd":11.59896,"start_position":-0.15658,"closed_pnl":-0.0054,"fee":-0.000347,"fee_token":"USDC","crossed":false,"liquidation":null,"hash":"0x3fa9a7be32069d834123044bf0312f0201cd00a3cd09bc55e3725310f10a776d","oid":644232190525,"tid":519099869588904,"twap_id":null}]}
+{"path":"/v1/markets/BTC/trades","delivery":"websocket","fetched_at":"2026-12-28T06:50:30.079Z","data":[{"time":1798440629452,"coin":"BTC","side":"sell","price":48347,"size":0.56726,"notional_usd":27425.319219999998,"buyer":"0x8e80c4b533dd977cf716b5c24fd9223129272804","seller":"0x522b92bcc19d01fe7585a9823435fe8204bde0e0","hash":"0xb81148db09f3bf4fb98b044bf032c102014a00c0a4f6de215bd9f42dc8f7993a","tid":458176209548376},{"time":1798440629452,"coin":"BTC","side":"sell","price":48347,"size":0.43274,"notional_usd":20921.680780000002,"buyer":"0x2d0d2d152e7bef498ce5d32aa84024eae0e10714","seller":"0x522b92bcc19d01fe7585a9823435fe8204bde0e0","hash":"0xb81148db09f3bf4fb98b044bf032c102014a00c0a4f6de215bd9f42dc8f7993a","tid":139872301514239}]}
+{"path":"/v1/markets/BTC/candles?interval=1m&limit=30","delivery":"websocket","fetched_at":"2026-12-28T06:50:34.558Z","data":[{"time_open":1798438860000,"time_close":1798438919999,"open":48404,"high":48410,"low":48403,"close":48406,"volume_base":3.01817,"trades":86},{"time_open":1798438920000,"time_close":1798438979999,"open":48405,"high":48416,"low":48405,"close":48412,"volume_base":1.77965,"trades":72}]}
+
+26/26 checks passed
+
+=== 2. 10-minute soak ===
+Soak https://tk.monokuma3910.workers.dev for 10 min from 2026-12-28T06:50:50.017Z
+06:50:52 requests=3 failed=0 ws=1 rest=2 trades 0/0 candles 0/0 weight=425 feed=open reconnects=0
+06:51:52 requests=28 failed=0 ws=4 rest=24 trades 35/35 candles 116/116 weight=453 feed=open reconnects=0
+06:52:52 requests=53 failed=0 ws=8 rest=45 trades 75/75 candles 232/232 weight=186 feed=open reconnects=0
+06:53:52 requests=78 failed=0 ws=13 rest=65 trades 115/115 candles 348/348 weight=166 feed=open reconnects=0
+06:54:52 requests=103 failed=0 ws=18 rest=85 trades 155/155 candles 464/464 weight=166 feed=open reconnects=0
+06:55:52 requests=128 failed=0 ws=23 rest=105 trades 185/185 candles 551/551 weight=186 feed=open reconnects=0
+06:56:52 requests=153 failed=0 ws=27 rest=126 trades 225/225 candles 667/667 weight=188 feed=open reconnects=0
+06:57:52 requests=178 failed=0 ws=32 rest=146 trades 265/265 candles 783/783 weight=166 feed=open reconnects=0
+06:58:52 requests=203 failed=0 ws=37 rest=166 trades 295/295 candles 870/870 weight=166 feed=open reconnects=0
+06:59:52 requests=228 failed=0 ws=42 rest=186 trades 335/335 candles 986/986 weight=166 feed=open reconnects=0
+{
+  "url": "https://tk.monokuma3910.workers.dev",
+  "from": "2026-12-28T06:50:50.017Z",
+  "to": "2026-12-28T07:00:50.056Z",
+  "runtime": "cloudflare-durable-object",
+  "requests": 250,
+  "failed": 0,
+  "served_by_websocket": 45,
+  "served_by_rest": 205,
+  "latency_ms": {
+    "p50": 583,
+    "p95": 705
+  },
+  "book_age_ms": {
+    "p50": 635,
+    "max": 942
+  },
+  "btc_price_diff_pct_max": 0.0165,
+  "trades": {
+    "compared": 365,
+    "missing": 0
+  },
+  "closed_candles": {
+    "compared": 1073,
+    "wrong": 0,
+    "forming_behind": 0
+  },
+  "upstream": {
+    "weight_per_min_max": 453,
+    "failures": 0,
+    "retries": 0
+  },
+  "feed_reconnects": 0,
+  "comparison_calls_unavailable": 10,
+  "problems": 0
+}
+
+The retry count above ends with the last status poll at 06:59:52. /v1/status showed 3 retries and 0 failures after the soak.
